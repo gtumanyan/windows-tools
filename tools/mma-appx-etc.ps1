@@ -20,6 +20,7 @@ Version:       3 ! Edge browser removal and much more
 				 + Remember commands typed in Run menu
 				 + Startup/Shutdown Verbose Status Messages
 				 + Set Windows Terminal to Automatically copy selection to clipboard
+			   3.1 - Exclude Edge removal as it prooved to be the fastest browser (I personally choose Turbo)
 #>
 # Using this to suppress much error output:
 $ErrorActionPreference = "SilentlyContinue"
@@ -39,9 +40,7 @@ $ErrorActionPreference = "SilentlyContinue"
 # the consumer-grade email/calendar/contacts apps, several Xbox gaming items,
 # et cetera.
 #
-# 3. Removes Edge browser.
-#
-# 4. Turns off Game Mode.
+# 3. Turns off Game Mode.
 
 # Must be run as Administrator, otherwise provisioned packages can't be removed
 If (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -250,9 +249,6 @@ $PreinstalledAppsToRemove = @(
 	'Microsoft.Wallet' 							# old
 )
 $PreinstalledAppsToRemove | Remove-Package
-
-"Removing Microsoft Edge..."
-iex "&{$(irm https://raw.githubusercontent.com/he3als/EdgeRemover/main/get.ps1)} -UninstallEdge -RemoveEdgeData -NonInteractive"
 
 "Removing IDMan autorun entry..." # Didn't find any decent portable (
 Remove-ItemProperty -Path HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run -Name IDMan -Force
