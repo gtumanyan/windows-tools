@@ -1,16 +1,16 @@
 #Requires -Version 5.1
-# InstalluBlock.ps1  rev 1.9.7
+# InstalluBlock.ps1 rev 1.10.0
 # Installs/updates uBlock Origin for every detected browser (installed and running portable builds).
-# Target version = most recent published release on github.com/gorhill/uBlock/releases ($releases[0]).
-# An installed build newer than that target is up to date (no warning, no downgrade); a prerelease
-# target keeps an installed stable build unless -Prerelease is given (per browser).
-# Payload       = newest signed .chromium.crx from those releases; Edge Add-ons CRX is the fallback
-#                 channel and the one whose builds self-update from the Edge CDN (update_url).
+# Target version = newest published release on github.com/gorhill/uBlock/releases (?per_page=1,
+#                  matching InstallWinget.ps1; pass -Stable for /releases/latest). Never downgrades.
+# Payload        = newest signed .chromium.crx from GitHub (self-updates via jsDelivr update_url
+#                  since 1.75.0); Edge Add-ons CRX (Edge CDN) is the fallback channel.
 # Safe to call from tools/Optimize.ps1 ("& $run_script"), -File, dot-source, or irm | iex.
 # Programmatically imports RU AdList settings + cloudStorageEnabled (policy/ManagedStorage,
 # live CDP, temporary headless CDP when closed, or Windows UI Automation) with no browser restart.
 # Budget: a full run completes in under ~20 seconds (single-release API parse, day-cached
 # settings, one CRX downloaded at a time, tightened wait loops).
+# Modeled on https://github.com/gtumanyan/windows-tools/blob/master/tools/InstalluBlock.ps1
 
 [CmdletBinding()]
 param(
@@ -62,7 +62,7 @@ $GH_API_BASE  = 'https://api.github.com/repos/gorhill/uBlock/releases'
 $AMO_XPI      = 'https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi'
 $UA           = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36'
 
-$ScriptVersion     = '1.9.7'
+$ScriptVersion     = '1.10.0'
 $script:SelfFile   = {}.File
 $script:RunAsFile  = -not [string]::IsNullOrEmpty($script:SelfFile)
 $script:ScriptName = if ($script:RunAsFile) { Split-Path $script:SelfFile -Leaf } else { 'InstalluBlock.ps1' }
@@ -83,6 +83,8 @@ $script:UnpackedDir = $null
 $script:EdgeCrx     = $null
 $script:EdgeCrxDone = $false
 $script:CdpSeq      = 0
+$script:EdgeVerChecked = $false
+$script:EdgeVer     = $null
 
 $PROC_NAMES = @(
     'turbo','chrome','msedge','brave','vivaldi','opera','browser','thorium','supermium',
@@ -150,8 +152,10 @@ function Finish([int]$Code) {
     # Closing line on every exit path: script name, version, and monotonic elapsed time (exit code is not printed).
     Close-Bar
     $sec = [math]::Round($script:Timer.Elapsed.TotalSeconds, 1)
+    # Invariant culture: a ru-RU console formats 96.1 as "96,1" otherwise.
+    $secTxt = $sec.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
     $color = if ($Code -eq 0) { 'Green' } elseif ($Code -eq 1) { 'Yellow' } else { 'Red' }
-    Write-Host ("{0} {1} - {2:0.0}s" -f $script:ScriptName, $ScriptVersion, $sec) -ForegroundColor $color
+    Write-Host ("{0} {1} - {2}s" -f $script:ScriptName, $ScriptVersion, $secTxt) -ForegroundColor $color
     $global:LASTEXITCODE = $Code
     # Exit only when loaded from a .ps1 file (returns cleanly to Optimize.ps1 on "& $run_script");
     # under irm | iex or ScriptBlock::Create, top-level callers execute "return" so the host stays open.
@@ -319,7 +323,8 @@ function Get-MostRecentRelease {
 function Resolve-TargetVersion {
     if ($Version) {
         if (-not (Test-ReleaseTag $Version)) { throw ("invalid -Version '{0}' (expected e.g. 1.77.4 or 1.77.5rc2)" -f $Version) }
-        return [pscustomobject]@{ Version = $Version.Trim().TrimStart('v'); Source = 'pinned'; Pre = [bool]($Version -match '(?i)(rc|b)\d+$') }
+        $pinPre = [bool]($Version -match '(?i)(rc|b)\d+$')
+        return [pscustomobject]@{ Version = $Version.Trim().TrimStart('v'); Source = 'pinned'; Pre = $pinPre }
     }
     # 1) Most recent release on GitHub (InstallWinget.ps1 selection): $releases[0].
     if (-not $NoFallback) {
@@ -327,11 +332,11 @@ function Resolve-TargetVersion {
         if ($rel -and (Test-ReleaseTag ([string]$rel.tag_name))) {
             $script:Release   = $rel
             $script:GhRelease = $rel
-            return [pscustomobject]@{
-                Version = ([string]$rel.tag_name) -replace '^v',''
-                Source  = $(if ($rel.prerelease) { 'github-rc' } else { 'github' })
-                Pre     = [bool]$rel.prerelease
-            }
+        return [pscustomobject]@{
+            Version = ([string]$rel.tag_name) -replace '^v',''
+            Source  = $(if ($rel.prerelease) { 'github-rc' } else { 'github' })
+            Pre     = [bool]$rel.prerelease
+        }
         }
     }
     # 2) Fallback: Edge Add-ons - the listing whose builds self-update from the Edge CDN.
@@ -344,6 +349,21 @@ function Resolve-TargetVersion {
         }
     } catch { }
     return $null
+}
+
+function Get-EdgeChannelVersion {
+    # Newest build published on the Edge Add-ons channel: the ceiling for the Edge-id build
+    # (odfafep...), which only ever publishes stable. Different host, so it costs no
+    # GitHub request. Cached for the run.
+    if ($script:EdgeVerChecked) { return $script:EdgeVer }
+    $script:EdgeVerChecked = $true
+    $script:EdgeVer = $null
+    try {
+        $ed = Invoke-RestMethod -Uri $EDGE_API -Headers @{ 'User-Agent' = $UA; 'Accept' = 'application/json' } -TimeoutSec 5
+        $ev = ([string]$ed.version).Trim().TrimStart('v')
+        if ($ev -match '^\d+\.\d+\.\d+') { $script:EdgeVer = $ev }
+    } catch { }
+    return $script:EdgeVer
 }
 
 function Get-UpdateChannel($Ubo) {
@@ -364,6 +384,24 @@ function Get-UpdateChannel($Ubo) {
         if ($u -match 'addons\.mozilla\.org|clients2\.firefox\.com') { return 'amo-cdn' }
         return 'custom-cdn'
     } catch { return 'unknown' }
+}
+
+function Invoke-CdpRequestUpdate($B, [string]$UboId) {
+    # Ask the browser to check its own update_url. The browser then downloads and installs the
+    # newer build itself - no prompt, no CRX file, no restart. Requires a DevTools port.
+    $ep = Find-LiveDevToolsEndpoint $B.UserDataDir $B.MainCmd
+    if (-not $ep) { return $false }
+    $ws = $null
+    try {
+        $ws = Connect-CdpBrowser $ep 'uBO update check'
+        $tg = Invoke-Cdp $ws 'Target.getTargets' $null $null 6
+        $hit = @($tg.targetInfos | Where-Object { [string]$_.url -like "chrome-extension://$UboId/*" } | Select-Object -First 1)
+        if ($hit.Count -eq 0) { return $false }
+        $sid = [string](Invoke-Cdp $ws 'Target.attachToTarget' @{ targetId = [string]$hit[0].targetId; flatten = $true } $null 6).sessionId
+        $null = Invoke-CdpEval $ws $sid "(function(){ try { if (self.chrome && self.chrome.runtime && self.chrome.runtime.requestUpdateCheck) { self.chrome.runtime.requestUpdateCheck().then(function(){}, function(){}); return 'sent'; } return 'unsupported'; } catch(e) { return 'error'; } })()" $true 6
+        return $true
+    } catch { return $false }
+    finally { if ($ws) { Close-CdpEndpoint $ws $ep } }
 }
 
 function Get-GitHubAsset([string]$Suffix, [string]$Ver, [switch]$ExpectCrx) {
@@ -402,27 +440,35 @@ function Get-EdgeCrx([string]$Ver) {
     return $null
 }
 
-function Get-CrxChannels([string]$Source) {
+function Get-CrxChannels([string]$Source, [string]$InstalledId) {
     # Ordered channel NAMES for Chromium-family browsers. Downloads are lazy: each channel's
     # CRX is fetched only when its turn comes, so a first-try success never pays for fallbacks.
     #   github  = signed .chromium.crx from the release (self-updates: its manifest carries
     #             update_url -> https://cdn.jsdelivr.net/gh/gorhill/uBlock@master/dist/chromium/update.xml)
     #   edge    = Microsoft Edge Add-ons CRX (self-updates from the Edge CDN update_url)
+    # The two CRX builds carry DIFFERENT extension ids: the GitHub one is the Chrome Web Store
+    # build (cjpalhd...), the Edge Add-ons one is the Edge build (odfafep...). Only the channel
+    # whose id matches the installed build is used, so a second copy of uBlock is never added.
     switch ($Channel) {
         'Edge'   { return @('edge') }
         'GitHub' { return @('github') }
-        default  { if ($Source -eq 'edge') { return @('edge') } else { return @('github','edge') } }
+        default  {
+            if ($InstalledId -eq $EDGE_ID) { return @('edge') }
+            if ($InstalledId -eq $CWS_ID) { return @('github') }
+            if ($Source -eq 'edge') { return @('edge') }
+            return @('github','edge')
+        }
     }
 }
 
 function Get-CrxFromChannel([string]$Ch, [string]$Ver) {
     if ($Ch -eq 'github') {
         $p = Get-GitHubAsset '.chromium.crx' $Ver -ExpectCrx
-        return [pscustomobject]@{ Path = $p; Channel = 'github' }
+        return [pscustomobject]@{ Path = $p; Channel = 'github'; ExtId = $CWS_ID }
     }
     $p = Get-EdgeCrx $Ver
     if (-not $p) { return $null }
-    return [pscustomobject]@{ Path = $p; Channel = 'edge-cdn' }
+    return [pscustomobject]@{ Path = $p; Channel = 'edge-cdn'; ExtId = $EDGE_ID }
 }
 
 function Get-UnpackedBuild([string]$Ver) {
@@ -1291,9 +1337,11 @@ function Wait-ForChromiumUbo($B, $PrevUbo, [int]$Seconds, [string]$Label, [DateT
             Start-Sleep -Milliseconds 400
             return $cur
         }
-        if (-not $announced -and ((Get-Date) - $start).TotalSeconds -ge 1.5) {
+        if (-not $announced -and -not $script:WaitSaid -and ((Get-Date) - $start).TotalSeconds -ge 1.5) {
+            # Announce once per browser: a second channel attempt must not repeat the line.
             Write-Tag 'WAIT' ("{0}: waiting up to {1}s for uBlock Origin install confirmation..." -f $Label, $Seconds) 'Cyan'
             $announced = $true
+            $script:WaitSaid = $true
         }
         Start-Sleep -Milliseconds 400
     }
@@ -1629,16 +1677,19 @@ function Get-CrxConfirmLabels {
     $short = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($s in @(
         'Add extension', 'Add extension.', 'Add extension...',
+        'Update extension', 'Update', 'Reinstall', 'Install extension',
         'Ajouter l''extension', 'Agregar extension', 'Aggiungi estensione',
         'Adicionar extensao', 'Extensie toevoegen', 'Dodaj rozszerzenie',
         'Uzantiyi ekle', 'Erweiterung hinzufuegen'
     )) { [void]$exact.Add((ConvertTo-UiLabel $s)) }
-    foreach ($s in @('Add', 'Ajouter', 'Agregar', 'Aggiungi', 'Adicionar', 'Dodaj', 'Ekle', 'OK')) {
+    foreach ($s in @('Add', 'Update', 'Reinstall', 'Installer', 'Actualizar',
+                     'Ajouter', 'Agregar', 'Aggiungi', 'Adicionar', 'Dodaj', 'Ekle', 'OK')) {
         [void]$short.Add((ConvertTo-UiLabel $s))
     }
-    # Russian: Add extension / Add (char codes)
+    # Russian: Add extension / Add / Update (char codes)
     [void]$exact.Add((ConvertTo-UiLabel (([string][char]0x0414)+[char]0x043E+[char]0x0431+[char]0x0430+[char]0x0432+[char]0x0438+[char]0x0442+[char]0x044C+' '+[char]0x0440+[char]0x0430+[char]0x0441+[char]0x0448+[char]0x0438+[char]0x0440+[char]0x0435+[char]0x043D+[char]0x0438+[char]0x0435)))
     [void]$short.Add((ConvertTo-UiLabel (([string][char]0x0414)+[char]0x043E+[char]0x0431+[char]0x0430+[char]0x0432+[char]0x0438+[char]0x0442+[char]0x044C)))
+    [void]$short.Add((ConvertTo-UiLabel (([string][char]0x041E)+[char]0x0431+[char]0x043D+[char]0x043E+[char]0x0432+[char]0x0438+[char]0x0442+[char]0x044C)))
     # Chinese: Add extension / Add (char codes)
     [void]$exact.Add((ConvertTo-UiLabel (([string][char]0x6DFB)+[char]0x52A0+[char]0x6269+[char]0x5C55+[char]0x7A0B+[char]0x5E8F)))
     [void]$short.Add((ConvertTo-UiLabel (([string][char]0x6DFB)+[char]0x52A0)))
@@ -2410,6 +2461,13 @@ foreach ($c in $candidates) {
     $uboVer = if ($ubo) { $ubo.Version } else { 'none' }
     $uboCmp = if ($ubo) { ConvertTo-UboVersion $ubo.Version } else { $null }
     $wantStable = [bool]$Stable -and (-not $Prerelease)
+    # Newest build on the Edge Add-ons channel: the ceiling for the Edge-id build
+    # (Edge publishes stable only). Resolved lazily and cached.
+    $stableCmp = $null
+    if ($ubo -and $ubo.Id -eq $EDGE_ID) {
+        $edgeCeiling = Get-EdgeChannelVersion
+        if ($edgeCeiling) { $stableCmp = ConvertTo-UboVersion $edgeCeiling }
+    }
     $action = 'Install'
     if ($id.Id -eq 'chrome' -and $id.Major -ge 139) { $action = 'Unsupported' }
     elseif ($RestoreOnly) { $action = if ($ubo) { 'Restore' } else { 'Install' } }
@@ -2418,8 +2476,10 @@ foreach ($c in $candidates) {
     elseif ($ubo -and $wantStable -and $verInfo -and $verInfo.Pre -and ($ubo.Version -notmatch '(?i)(rc|b)\d')) {
         $action = 'Hold'
     }
-    elseif ($ubo -and $id.PolicyKey -and -not $UseCrx -and -not $UseUnpacked -and $verInfo -and $verInfo.Pre -and ($ubo.Id -eq $EDGE_ID)) {
-        # Edge Add-ons only publishes stable builds; keep stable on policy-managed browsers during an rc.
+    elseif ($ubo -and $ubo.Id -eq $EDGE_ID -and $stableCmp -and $uboCmp -and $uboCmp -ge $stableCmp) {
+        # The Edge Add-ons build (odfafep...) publishes stable only, and the GitHub CRX is a
+        # different extension id (cjpalhd...) - installing it would add a second uBlock.
+        # Held only when it is already at the newest stable for that channel.
         $action = 'Hold'
     }
     elseif ($ubo) { $action = 'Update' }
@@ -2463,7 +2523,7 @@ if ($ScanOnly) {
     Write-Host ("{0} {1}  |  Target: uBlock Origin {2} ({3})  |  Admin: {4}" -f $script:ScriptName, $ScriptVersion, $latest, $srcTag, $IsAdmin)
     $inventory | Select-Object Name, Mode, Running, Pids, UboVersion, Channel, Action, Settings, UdSource, UserDataDir | Format-Table -AutoSize
     if (@($inventory | Where-Object { $_.Action -eq 'Hold' }).Count -gt 0) {
-        Write-Tag 'NOTE' 'Hold = policy-managed store build or -Stable target kept while newest release is a prerelease' 'Cyan'
+        Write-Tag 'NOTE' 'Hold = Edge Add-ons build already at the newest stable for that channel (the GitHub CRX is a different extension id)' 'Cyan'
     }
     foreach ($sd in $strayDirs) { Write-Tag 'NOTE' "stray rev 1.5.1 folder (safe to delete): $sd" 'Cyan' }
     Finish 0; return
@@ -2492,10 +2552,12 @@ if (-not $RestoreOnly -and -not $Force -and $pending.Count -eq 0) {
         (ConvertTo-UboVersion $_.UboVersion) -and ((ConvertTo-UboVersion $_.UboVersion) -gt $latestCmp)
     })
     $held = @($supported | Where-Object { $_.Action -eq 'Hold' })
+    $stableTxt = $script:EdgeVer
+    if (-not $stableTxt) { $stableTxt = 'stable' }
     if ($newer.Count -gt 0) {
         Write-Host ("uBlock Origin {0} already installed - nothing to do (newer than the most recent release {1} from {2}; {3})" -f $curText, $latest, $verInfo.Source, $selfNote) -ForegroundColor Green
     } elseif ($held.Count -gt 0) {
-        Write-Host ("uBlock Origin {0} installed - most recent release {1} is a prerelease; nothing to do (use -Prerelease to install it)" -f $curText, $latest) -ForegroundColor Green
+        Write-Host ("uBlock Origin {0} installed - already at the newest stable {1} for this channel; nothing to do (use -Prerelease to install {2})" -f $curText, $stableTxt, $latest) -ForegroundColor Green
     } else {
         Write-Host ("uBlock Origin {0} already installed - nothing to do ({1})" -f $curText, $selfNote) -ForegroundColor Green
     }
@@ -2508,16 +2570,20 @@ if (-not $RestoreOnly -and -not $Force -and $pending.Count -eq 0) {
     Finish 0; return
 }
 
-$work = if ($RestoreOnly) {
-    @($supported)
+# Wrap the whole 'if' in @() so $work is ALWAYS an array. A single-element result
+# assigned from an 'if' expression is unrolled to a scalar, and a scalar PSCustomObject
+# has no .Count in Windows PowerShell 5.1 - which made "$idx / $work.Count" divide by zero.
+$work = @(if ($RestoreOnly) {
+    $supported
 } elseif (-not $SkipRestore) {
-    @($supported | Where-Object { ($_.Action -notin @('UpToDate','Hold')) -or $_.Settings -eq 'pending' })
+    $supported | Where-Object { ($_.Action -notin @('UpToDate','Hold')) -or $_.Settings -eq 'pending' }
 } else {
-    @($pending)
-}
+    $pending
+})
+$workCount = $work.Count
 
 if ($RestoreOnly) {
-    Write-Step ("restore-only - {0} browser(s) targeted" -f $work.Count) 15
+    Write-Step ("restore-only - {0} browser(s) targeted" -f $workCount) 15
 } else {
     # "(github-rc)" in the target line already marks a prerelease; no extra NOTE on success.
     Write-Step ("target {0} ({1}) - {2} of {3} browser(s) to update" -f $latest, $verInfo.Source, $pending.Count, $supported.Count) 15
@@ -2565,12 +2631,12 @@ $recordStamp = {
 }
 
 $policyOk = 0; $installedOk = 0; $prompted = 0; $unpackedOk = 0
-$restoredOk = 0; $restoreFailed = 0; $skipped = 0; $idx = 0
+$restoredOk = 0; $restoreFailed = 0; $skipped = 0; $idx = 0; $alreadyOk = 0; $selfUpd = 0
 $unconfirmedCrx = $null; $needAdminHint = $false; $needFallbackNote = $false
 
 foreach ($b in $work) {
     $idx++
-    $pct         = 25 + [int][math]::Round(65 * ($idx / $work.Count))
+    $pct         = 25 + [int][math]::Round(65 * ($idx / [math]::Max(1, $workCount)))
     $label       = if ($b.Mode -eq 'Portable') { "$($b.Name) (Portable)" } else { $b.Name }
     $needInstall = (-not $RestoreOnly) -and ($b.Action -notin @('UpToDate','Hold'))
     $liveEp = $null; $liveWs = $null
@@ -2629,6 +2695,16 @@ foreach ($b in $work) {
         $promptUtc = [DateTime]::UtcNow
         $crxUsed = $null
         $crxChannels = @()
+        $script:WaitSaid = $false
+        # A packed store build owns its own updates (update_url -> store/CDN). Opening a CRX
+        # over it is refused by Chromium 137+ and turns into a download prompt, so the
+        # browser is asked to update itself instead.
+        $storeChan = if ($b.UboInfo) { Get-UpdateChannel $b.UboInfo } else { 'unknown' }
+        $selfUpdate = ($storeChan -in @('github-cdn','edge-cdn','cws-cdn','amo-cdn'))
+        $useSelfUpdate = $false
+        $installedThis = $false
+        $triedCrx = $false
+        $unchangedThis = $false
         $pendingNextStart = $false
         $installNote = ''
 
@@ -2661,7 +2737,7 @@ foreach ($b in $work) {
                     $silentOk = $true
                 } catch {
                     Write-Warn ("{0}: {1} force-list failed ({2}) - using CRX channel" -f $label, $hive, $_.Exception.Message)
-                    $crxChannels = @(Get-CrxChannels $(if ($verInfo) { $verInfo.Source } else { 'github' }))
+                    $crxChannels = @(Get-CrxChannels $(if ($verInfo) { $verInfo.Source } else { 'github' }) $(if ($b.UboInfo) { $b.UboInfo.Id } else { $null }))
                 }
                 if ($silentOk) {
                     $policyOk++; $pendingNextStart = $true
@@ -2683,17 +2759,43 @@ foreach ($b in $work) {
                 New-ItemProperty -LiteralPath $hkcuExt -Name 'update_url' -Value $EDGE_FEED -PropertyType String -Force | Out-Null
                 $policyOk++; $pendingNextStart = $true
                 $installNote = 'HKCU external extension registered'
+            } elseif ($selfUpdate) {
+                # Already a store build: let the browser update itself, never open a CRX.
+                $useSelfUpdate = $true
+                $installNote = "uBlock $($b.UboInfo.Version) self-updates from $storeChan"
             } else {
                 # Turbo, Opera, Cent, Thorium, Yandex, or non-elevated Chromium.
                 # Channel order only - each CRX is downloaded lazily when its turn comes.
-                $crxChannels = @(Get-CrxChannels $(if ($verInfo) { $verInfo.Source } else { 'github' }))
+                # The channel whose extension id matches the installed build is used first,
+                # so a second copy of uBlock is never installed next to the first.
+                $crxChannels = @(Get-CrxChannels $(if ($verInfo) { $verInfo.Source } else { 'github' }) $(if ($b.UboInfo) { $b.UboInfo.Id } else { $null }))
+            }
+        }
+
+        # Self-update path: trigger the browser's own update check over CDP when a DevTools
+        # port is available; otherwise report that the browser updates itself on its schedule.
+        if ($useSelfUpdate) {
+            $sent = $false
+            try { $sent = Invoke-CdpRequestUpdate $b $b.UboInfo.Id } catch { }
+            $before = ConvertTo-UboVersion $b.UboInfo.Version
+            if ($sent) {
+                $newUbo = Wait-ForChromiumUbo $b $b.UboInfo $WaitSec $label $promptUtc $false $false
+                $after = if ($newUbo) { ConvertTo-UboVersion $newUbo.Version } else { $null }
+                if ($after -and $before -and $after -gt $before) {
+                    $ubo = $newUbo; $installedOk++; $installedThis = $true
+                    $installNote = "updated $($ubo.Version) via $storeChan (browser's own updater, no prompt)"
+                } else {
+                    $selfUpd++; $installedThis = $true
+                    $installNote = "uBlock $($b.UboInfo.Version) self-updates from $storeChan - browser updates on its own schedule"
+                }
+            } else {
+                $selfUpd++; $installedThis = $true
+                $installNote = "uBlock $($b.UboInfo.Version) self-updates from $storeChan - no action needed (enable chrome://inspect/#remote-debugging to trigger it now)"
             }
         }
 
         # Open channels one at a time and wait for the browser to confirm the install.
         # The next channel's CRX is only downloaded if the previous one failed or timed out.
-        $installedThis = $false
-        $triedCrx = $false
         if ($crxChannels.Count -gt 0) {
             foreach ($chName in $crxChannels) {
                 $cand = $null
@@ -2712,16 +2814,30 @@ foreach ($b in $work) {
                 try { $opened = Open-CrxWithAutoConfirm $b $cand.Path $WaitSec $b.UboInfo $promptUtc $allowSameNewer $allowSame }
                 catch { Write-Warn ("{0}: UI Automation unavailable ({1}); confirm the prompt in the browser" -f $label, $_.Exception.Message) }
                 $crxUsed = $cand.Path
-                $autoTag = if ($opened.Clicked) { ', auto-confirmed (UIA)' } elseif ($RequireConfirm -or -not $NoConfirm) { '' } else { '' }
+                $autoTag = if ($opened.Clicked) { ', auto-confirmed (UIA)' } else { '' }
                 $installNote = "opened $(Split-Path $cand.Path -Leaf) ($($cand.Channel)$autoTag)"
                 $newUbo = $opened.Ubo
+                $remSec = [math]::Max(1, [int][math]::Ceiling($WaitSec - ([DateTime]::UtcNow - $promptUtc).TotalSeconds))
                 if ($newUbo) {
                     Start-Sleep -Milliseconds 300
                 } else {
-                    $remSec = [math]::Max(1, [int][math]::Ceiling($WaitSec - ([DateTime]::UtcNow - $promptUtc).TotalSeconds))
                     $newUbo = Wait-ForChromiumUbo $b $b.UboInfo $remSec $label $promptUtc $allowSameNewer $allowSame
                 }
-                if ($newUbo) {
+                $waitBudget = $remSec
+                $beforeId  = if ($b.UboInfo) { $b.UboInfo.Id } else { $null }
+                $beforeVer = if ($b.UboInfo) { $b.UboInfo.Version } else { $null }
+                $afterId   = if ($newUbo) { $newUbo.Id } else { $null }
+                $afterVer  = if ($newUbo) { $newUbo.Version } else { $null }
+                $idOk = ($afterId -and $afterId -eq $cand.ExtId)
+                $grew = $false
+                if ($afterVer) {
+                    if (-not $beforeVer) { $grew = $true }
+                    else {
+                        $bc = ConvertTo-UboVersion $beforeVer; $ac = ConvertTo-UboVersion $afterVer
+                        if ($ac -and $bc -and $ac -gt $bc) { $grew = $true }
+                    }
+                }
+                if ($newUbo -and $idOk -and ($grew -or $allowSameIfNewer)) {
                     $ubo = $newUbo; $installedOk++; $installedThis = $true
                     $chan = Get-UpdateChannel $ubo
                     $suffix = if ($chan -in @('github-cdn','edge-cdn','cws-cdn','amo-cdn')) { ' (self-updates from CDN)' }
@@ -2729,7 +2845,17 @@ foreach ($b in $work) {
                     $installNote = "installed $($ubo.Version) via $($cand.Channel)$suffix"
                     break
                 }
-                Write-Warn ("{0}: {1} not confirmed within {2}s - trying next channel" -f $label, $cand.Channel, $WaitSec)
+                if ($newUbo -and $idOk -and -not $grew) {
+                    # The channel has no newer build (Edge Add-ons publishes stable only).
+                    $ubo = $newUbo; $unchangedThis = $true; $installedThis = $true; $alreadyOk++
+                    $installNote = "already $($ubo.Version) via $($cand.Channel) (channel serves no newer build)"
+                    break
+                }
+                if ($newUbo -and -not $idOk -and $beforeId) {
+                    Write-Warn ("{0}: {1} would add a second uBlock (id {2}) - skipped" -f $label, $cand.Channel, $cand.ExtId)
+                } else {
+                    Write-Warn ("{0}: {1} not confirmed within {2}s - trying next channel" -f $label, $cand.Channel, $waitBudget)
+                }
             }
             if (-not $triedCrx) {
                 $src = Get-UnpackedBuild $latest
@@ -2849,6 +2975,8 @@ if ($done -eq 0) {
 
 $parts = New-Object System.Collections.Generic.List[string]
 if ($installedOk -gt 0)   { $parts.Add("$installedOk installed") }
+if ($alreadyOk -gt 0)     { $parts.Add("$alreadyOk already current") }
+if ($selfUpd -gt 0)      { $parts.Add("$selfUpd self-updating") }
 if ($policyOk -gt 0)      { $parts.Add("$policyOk policy") }
 if ($unpackedOk -gt 0)    { $parts.Add("$unpackedOk unpacked") }
 if ($prompted -gt 0)      { $parts.Add("$prompted awaiting confirm") }
