@@ -140,7 +140,7 @@ function Set-PathPermissions {
 # Newest published release (stable + prerelease), by publish time
 # ------------------------------------------------------------------------ #
 
-$releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/winget-cli/releases?per_page=100'
+$releases = Invoke-RestMethod https://api.github.com/repos/microsoft/winget-cli/releases?per_page=1
 $latest = $releases[0]
 try { $VersionInstalled = & winget --version }
 catch {
