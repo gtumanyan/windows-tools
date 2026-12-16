@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# InstalluBlock.ps1 rev 1.10.0
+# InstalluBlock.ps1 rev 1.11.1
 # Installs/updates uBlock Origin for every detected browser (installed and running portable builds).
 # Target version = newest published release on github.com/gorhill/uBlock/releases (?per_page=1,
 #                  matching InstallWinget.ps1; pass -Stable for /releases/latest). Never downgrades.
@@ -36,7 +36,8 @@ param(
     [int]      $DebugPort = 0,                             # optional live CDP port on 127.0.0.1
     [int]      $WaitSec = 20,                              # seconds to wait for CRX confirmation
     [switch]   $Force,                                     # reinstall/re-import even when already current
-    [switch]   $UseCrx,                                    # open signed CRX instead of HKLM force-list
+    [switch]   $UseCrx,                                    # prefer signed CRX instead of HKLM force-list
+    [switch]   $UseStore,                                  # programmatically install via Edge Add-ons UIA
     [switch]   $UseUnpacked,                               # stage unpacked .chromium.zip in InstalluBlock
     [switch]   $NoFallback,                                # Edge Add-ons only: never touch GitHub releases
     [switch]   $Quiet,                                     # single-line updating progress bar + summary
@@ -53,6 +54,7 @@ $FF_ID        = 'uBlock0@raymondhill.net'
 $LEGACY_TYPO  = 'odafepnkmbhccpbejgmiehpchacaeak'          # 31-char typo from rev 1.4.2-1.5.1
 $EDGE_FEED    = 'https://edge.microsoft.com/extensionwebstorebase/v1/crx'   # also the Edge CDN update_url (self-updating builds)
 $EDGE_API     = 'https://microsoftedge.microsoft.com/addons/getproductdetailsbycrxid/' + $EDGE_ID
+$EDGE_STORE   = 'https://microsoftedge.microsoft.com/addons/detail/ublock-origin/' + $EDGE_ID
 $EDGE_CRX_URL = $EDGE_FEED + '?' + (@(
     'response=redirect', 'prod=chromiumcrx', 'prodchannel=',
     ('x=id%3D{0}%26installsource%3Dondemand%26uc' -f $EDGE_ID)
@@ -62,7 +64,7 @@ $GH_API_BASE  = 'https://api.github.com/repos/gorhill/uBlock/releases'
 $AMO_XPI      = 'https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi'
 $UA           = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36'
 
-$ScriptVersion     = '1.10.0'
+$ScriptVersion     = '1.11.1'
 $script:SelfFile   = {}.File
 $script:RunAsFile  = -not [string]::IsNullOrEmpty($script:SelfFile)
 $script:ScriptName = if ($script:RunAsFile) { Split-Path $script:SelfFile -Leaf } else { 'InstalluBlock.ps1' }
@@ -428,7 +430,11 @@ function Get-GitHubAsset([string]$Suffix, [string]$Ver, [switch]$ExpectCrx) {
 function Get-EdgeCrx([string]$Ver) {
     if ($script:EdgeCrxDone) { return $script:EdgeCrx }
     $script:EdgeCrxDone = $true
-    $out = Join-Path $StageDir "uBlock0_$Ver.edge.crx"
+    # Edge Add-ons serves stable builds only; tag the file with the Edge channel version
+    # instead of a GitHub prerelease tag (e.g. 1.77.5rc2).
+    $edgeVer = Get-EdgeChannelVersion
+    $fileVer = if ($edgeVer) { $edgeVer } else { $Ver }
+    $out = Join-Path $StageDir "uBlock0_$fileVer.edge.crx"
     if (Test-CrxFile $out) { $script:EdgeCrx = $out; return $out }
     $urls = @($EDGE_CRX_URL, ((@($EDGE_CRX_URL, 'prodversion=142.0.0.0')) -join '&'))
     foreach ($u in $urls) {
@@ -1699,23 +1705,568 @@ function Get-CrxConfirmLabels {
     return @{ Exact = $exact; Short = $short }
 }
 
+function Get-ChromiumPrefFlags($B) {
+    # Read lightweight UI/download prefs from both Preferences and Secure Preferences
+    # (non-domain-joined Windows stores extensions.ui.developer_mode in Secure Preferences).
+    $res = @{ PromptForDownload = $false; DeveloperMode = $false }
+    if (-not $B.UserDataDir) { return $res }
+    foreach ($profDir in @(Get-ChromiumProfiles $B.UserDataDir $B.ProfileDir)) {
+        foreach ($pfName in @('Preferences','Secure Preferences')) {
+            $pf = Join-Path $profDir $pfName
+            if (-not (Test-Path -LiteralPath $pf -PathType Leaf)) { continue }
+            try {
+                $obj = (Get-Content -LiteralPath $pf -Raw -Encoding UTF8) | ConvertFrom-Json
+                $dl = $obj.PSObject.Properties['download']
+                if ($dl -and $dl.Value -and $dl.Value.PSObject.Properties['prompt_for_download'] -and [bool]$dl.Value.prompt_for_download) {
+                    $res.PromptForDownload = $true
+                }
+                $ex = $obj.PSObject.Properties['extensions']
+                if ($ex -and $ex.Value -and $ex.Value.PSObject.Properties['ui'] -and $ex.Value.ui -and $ex.Value.ui.PSObject.Properties['developer_mode'] -and [bool]$ex.Value.ui.developer_mode) {
+                    $res.DeveloperMode = $true
+                }
+            } catch { }
+        }
+        break
+    }
+    return $res
+}
+
+function Get-CrxCliBlockReason($B, $PrefFlags) {
+    # Chromium 137+ routes CLI .crx file paths through file:// -> DownloadManager instead of
+    # CrxInstaller, popping a Save As / download dialog. Earlier builds also do this whenever
+    # download.prompt_for_download is enabled (PromptForDownload + non-trusted file:// origin).
+    if ($B.Major -ge 137) {
+        return "Chromium $($B.Major) opens CLI .crx files as downloads instead of installing"
+    }
+    if ($B.Id -eq 'turbo' -and $B.Major -eq 0) {
+        return 'Turbo Browser opens CLI .crx files as downloads instead of installing'
+    }
+    if ($PrefFlags -and $PrefFlags.PromptForDownload) {
+        return 'download.prompt_for_download is enabled (triggers Save As instead of CRX install)'
+    }
+    return $null
+}
+
+function Get-CrxDownloadSnapshot([string]$CrxLeaf) {
+    $snap = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $dlDir = Join-Path $env:USERPROFILE 'Downloads'
+    if (-not (Test-Path -LiteralPath $dlDir -PathType Container)) { return $snap }
+    $stem = [IO.Path]::GetFileNameWithoutExtension($CrxLeaf)
+    if (-not $stem) { return $snap }
+    foreach ($f in @(Get-ChildItem -LiteralPath $dlDir -Filter "$stem*" -File -ErrorAction SilentlyContinue)) {
+        [void]$snap.Add($f.Name)
+    }
+    return $snap
+}
+
+function Get-ExtensionsUiLabels {
+    $mk = { New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase) }
+    $dev   = & $mk
+    $load  = & $mk
+    $store = & $mk
+    $extTitle = @('extensions')
+    foreach ($s in @('Developer mode','Mode developpeur','Modo de desarrollador','Entwicklermodus','Modalita sviluppatore','Tryb programisty','Gelistirici modu','Modo do desenvolvedor','Ontwikkelaarsmodus')) {
+        [void]$dev.Add((ConvertTo-UiLabel $s))
+    }
+    foreach ($s in @('Load unpacked','Load unpacked extension','Charger l''extension non empaquetee','Cargar descomprimida','Entpackte Erweiterung laden','Carica estensione non pacchettizzata','Zaladuj rozpakowane','Paketlenmemis oge yukle','Carregar sem compactacao')) {
+        [void]$load.Add((ConvertTo-UiLabel $s))
+    }
+    foreach ($s in @('Get','Install','Add','Obtenir','Obtener','Holen','Ottieni','Obter','Pobierz','Al')) {
+        [void]$store.Add((ConvertTo-UiLabel $s))
+    }
+    # Russian (char codes keep PS 5.1 ANSI-safe)
+    $ruDev   = ([string][char]0x0420)+[char]0x0435+[char]0x0436+[char]0x0438+[char]0x043C+' '+[char]0x0440+[char]0x0430+[char]0x0437+[char]0x0440+[char]0x0430+[char]0x0431+[char]0x043E+[char]0x0442+[char]0x0447+[char]0x0438+[char]0x043A+[char]0x0430
+    $ruLoad1 = ([string][char]0x0417)+[char]0x0430+[char]0x0433+[char]0x0440+[char]0x0443+[char]0x0437+[char]0x0438+[char]0x0442+[char]0x044C+' '+[char]0x0440+[char]0x0430+[char]0x0441+[char]0x043F+[char]0x0430+[char]0x043A+[char]0x043E+[char]0x0432+[char]0x0430+[char]0x043D+[char]0x043D+[char]0x043E+[char]0x0435+' '+[char]0x0440+[char]0x0430+[char]0x0441+[char]0x0448+[char]0x0438+[char]0x0440+[char]0x0435+[char]0x043D+[char]0x0438+[char]0x0435
+    $ruLoad2 = ([string][char]0x0417)+[char]0x0430+[char]0x0433+[char]0x0440+[char]0x0443+[char]0x0437+[char]0x0438+[char]0x0442+[char]0x044C+' '+[char]0x0440+[char]0x0430+[char]0x0441+[char]0x043F+[char]0x0430+[char]0x043A+[char]0x043E+[char]0x0432+[char]0x0430+[char]0x043D+[char]0x043D+[char]0x043E+[char]0x0435
+    $ruGet   = ([string][char]0x041F)+[char]0x043E+[char]0x043B+[char]0x0443+[char]0x0447+[char]0x0438+[char]0x0442+[char]0x044C
+    $ruExt   = ([string][char]0x0420)+[char]0x0430+[char]0x0441+[char]0x0448+[char]0x0438+[char]0x0440+[char]0x0435+[char]0x043D+[char]0x0438+[char]0x044F
+    [void]$dev.Add((ConvertTo-UiLabel $ruDev))
+    [void]$load.Add((ConvertTo-UiLabel $ruLoad1))
+    [void]$load.Add((ConvertTo-UiLabel $ruLoad2))
+    [void]$store.Add((ConvertTo-UiLabel $ruGet))
+    # Chinese Simplified / Traditional
+    $zhDev   = ([string][char]0x5F00)+[char]0x53D1+[char]0x8005+[char]0x6A21+[char]0x5F0F
+    $zhTwDev = ([string][char]0x958B)+[char]0x767C+[char]0x4EBA+[char]0x54E1+[char]0x6A21+[char]0x5F0F
+    $zhLoad  = ([string][char]0x52A0)+[char]0x8F7D+[char]0x5DF2+[char]0x89E3+[char]0x538B+[char]0x7684+[char]0x6269+[char]0x5C55+[char]0x7A0B+[char]0x5E8F
+    $zhTwLd  = ([string][char]0x8F09)+[char]0x5165+[char]0x672A+[char]0x5C01+[char]0x88DD+[char]0x9805+[char]0x76EE
+    $zhGet   = ([string][char]0x83B7)+[char]0x53D6
+    $zhTwGet = ([string][char]0x53D6)+[char]0x5F97
+    $zhExt   = ([string][char]0x6269)+[char]0x5C55+[char]0x7A0B+[char]0x5E8F
+    $zhTwExt = ([string][char]0x64F4)+[char]0x5145+[char]0x529F+[char]0x80FD
+    [void]$dev.Add((ConvertTo-UiLabel $zhDev)); [void]$dev.Add((ConvertTo-UiLabel $zhTwDev))
+    [void]$load.Add((ConvertTo-UiLabel $zhLoad)); [void]$load.Add((ConvertTo-UiLabel $zhTwLd))
+    [void]$store.Add((ConvertTo-UiLabel $zhGet)); [void]$store.Add((ConvertTo-UiLabel $zhTwGet))
+    # Japanese / Korean
+    [void]$dev.Add((ConvertTo-UiLabel (([string][char]0x30C7)+[char]0x30D9+[char]0x30ED+[char]0x30C3+[char]0x30D1+[char]0x30FC+' '+[char]0x30E2+[char]0x30FC+[char]0x30C9)))
+    [void]$dev.Add((ConvertTo-UiLabel (([string][char]0xAC1C)+[char]0xBC1C+[char]0xC790+' '+[char]0xBAA8+[char]0xB4DC)))
+    [void]$load.Add((ConvertTo-UiLabel (([string][char]0x30D1)+[char]0x30C3+[char]0x30B1+[char]0x30FC+[char]0x30B8+[char]0x5316+[char]0x3055+[char]0x308C+[char]0x3066+[char]0x3044+[char]0x306A+[char]0x3044+[char]0x62E1+[char]0x5F35+[char]0x6A5F+[char]0x80FD+[char]0x3092+[char]0x8AAD+[char]0x307F+[char]0x8FBC+[char]0x3080)))
+    $extTitle += @($ruExt, $zhExt, $zhTwExt, 'erweiterungen', 'estensioni', 'rozszerzenia', 'uzantilar')
+    return @{ DevMode = $dev; LoadUnpacked = $load; StoreGet = $store; ExtTitles = $extTitle }
+}
+
+function Invoke-UiaActivateElement($El, [IntPtr]$WinHwnd, $InvPat, $TogPat, [bool]$WantToggleOn = $false) {
+    if (-not $El) { return $false }
+    if ($WantToggleOn) {
+        $tp = $null
+        try {
+            if ($El.TryGetCurrentPattern($TogPat, [ref]$tp) -and $tp) {
+                if ($tp.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::Off) {
+                    $tp.Toggle()
+                }
+                return $true
+            }
+        } catch { }
+    }
+    $ip = $null
+    try {
+        if ($El.TryGetCurrentPattern($InvPat, [ref]$ip) -and $ip) {
+            $ip.Invoke()
+            return $true
+        }
+    } catch { }
+    try {
+        [UboWin32]::SetForegroundWindow($WinHwnd) | Out-Null
+        $El.SetFocus()
+        Start-Sleep -Milliseconds 100
+        [UboWin32]::TapKey(0x20)
+        return $true
+    } catch { }
+    try {
+        [UboWin32]::SetForegroundWindow($WinHwnd) | Out-Null
+        $rect = $El.Current.BoundingRectangle
+        if (-not $rect.IsEmpty -and $rect.Width -gt 2 -and $rect.Height -gt 2) {
+            [UboWin32]::ClickAt([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+            return $true
+        }
+    } catch { }
+    return $false
+}
+
+function Install-ChromiumUnpackedViaUia($B, [string]$Ver, [string]$Label, $PrevUbo = $null, [DateTime]$SinceUtc = [DateTime]::UtcNow, [bool]$AllowSameIfNewer = $false) {
+    # 100% programmatic install with zero download dialog and zero manual drag-and-drop:
+    # stages unpacked uBlock into a persistent directory, opens chrome://extensions,
+    # enables Developer mode via UIA if needed, clicks "Load unpacked", populates the
+    # native #32770 Select Folder dialog (Edit 1152/1148 + button 1), and closes only
+    # the temporary window it opened. Persists permanently in Secure Preferences.
+    if (-not [Environment]::UserInteractive) { return @{ Ok = $false; Ubo = $null; Path = $null; Reason = 'non-interactive session' } }
+    if ($NoUiAutomation) { return @{ Ok = $false; Ubo = $null; Path = $null; Reason = 'UIA disabled by -NoUiAutomation' } }
+
+    $extracted = $null
+    try { $extracted = Get-UnpackedBuild $Ver }
+    catch { return @{ Ok = $false; Ubo = $null; Path = $null; Reason = "unpacked zip unavailable ($($_.Exception.Message))" } }
+    $persistentDir = (Join-Path $StageDir 'uBlock0-chromium').TrimEnd('\')
+    try { Sync-UnpackedDir $extracted $persistentDir }
+    catch { return @{ Ok = $false; Ubo = $null; Path = $null; Reason = "failed to stage $persistentDir ($($_.Exception.Message))" } }
+
+    try {
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase -ErrorAction Stop
+        Initialize-UboWin32
+        try { [UboWin32]::SetProcessDPIAware() | Out-Null } catch { }
+    } catch {
+        return @{ Ok = $false; Ubo = $null; Path = $persistentDir; Reason = "UI Automation unavailable ($($_.Exception.Message))" }
+    }
+
+    $AE       = [System.Windows.Automation.AutomationElement]
+    $TS       = [System.Windows.Automation.TreeScope]
+    $CT       = [System.Windows.Automation.ControlType]
+    $ctlCond  = New-Object System.Windows.Automation.OrCondition (
+        (New-Object System.Windows.Automation.PropertyCondition ($AE::ControlTypeProperty, $CT::Button)),
+        (New-Object System.Windows.Automation.PropertyCondition ($AE::ControlTypeProperty, $CT::CheckBox))
+    )
+    $invPat   = [System.Windows.Automation.InvokePattern]::Pattern
+    $togPat   = [System.Windows.Automation.TogglePattern]::Pattern
+    $valPat   = [System.Windows.Automation.ValuePattern]::Pattern
+    $labels   = Get-ExtensionsUiLabels
+
+    $beforePids = @(Get-ExePids $B.Exe)
+    $wasRunning = ($beforePids.Count -gt 0)
+    $beforeWins = New-Object 'System.Collections.Generic.HashSet[int64]'
+    foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
+        if ($beforePids -contains ([UboWin32]::PidOf($h))) { [void]$beforeWins.Add($h.ToInt64()) }
+    }
+    $beforeDlgs = New-Object 'System.Collections.Generic.HashSet[int64]'
+    foreach ($d in [UboWin32]::TopByClass('#32770')) { [void]$beforeDlgs.Add($d.ToInt64()) }
+
+    Write-Tag 'WAIT' ("{0}: installing uBlock Origin {1} programmatically via chrome://extensions..." -f $Label, $Ver) 'Cyan'
+    $script:WaitSaid = $true
+
+    Start-BrowserWithArg $B @('--new-window', 'chrome://extensions')
+
+    $targetHwnd = [IntPtr]::Zero; $isNewWin = $false; $newWin = [IntPtr]::Zero; $pids = @()
+    $navTried = $false
+    $wStart = Get-Date; $wEnd = $wStart.AddSeconds(7)
+    while ((Get-Date) -lt $wEnd) {
+        $pids = @(Get-ExePids $B.Exe)
+        $fallback = [IntPtr]::Zero
+        foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
+            if ($pids -notcontains ([UboWin32]::PidOf($h))) { continue }
+            $isNew = -not $beforeWins.Contains($h.ToInt64())
+            if ($isNew -and $newWin -eq [IntPtr]::Zero) { $newWin = $h }
+            $tl = ([UboWin32]::TitleOf($h)).ToLowerInvariant()
+            $titleMatch = $false
+            foreach ($kw in $labels.ExtTitles) {
+                if ($tl -like "*$kw*") { $titleMatch = $true; break }
+            }
+            if ($titleMatch) {
+                if ($isNew) { $targetHwnd = $h; $isNewWin = $true; break }
+                if ($fallback -eq [IntPtr]::Zero) { $fallback = $h }
+            }
+        }
+        if ($targetHwnd -ne [IntPtr]::Zero) { break }
+        if ($fallback -ne [IntPtr]::Zero -and ((Get-Date) - $wStart).TotalSeconds -ge 1.8) {
+            $targetHwnd = $fallback; $isNewWin = $false; break
+        }
+        if (-not $navTried -and ((Get-Date) - $wStart).TotalSeconds -ge 3.0) {
+            if ($newWin -eq [IntPtr]::Zero) {
+                Start-BrowserWithArg $B @('--new-window', 'about:blank')
+                Start-Sleep -Milliseconds 900
+                $pids = @(Get-ExePids $B.Exe)
+                foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
+                    if (($pids -contains ([UboWin32]::PidOf($h))) -and -not $beforeWins.Contains($h.ToInt64())) { $newWin = $h; break }
+                }
+            }
+            $navTried = $true
+            if ($newWin -ne [IntPtr]::Zero) {
+                try {
+                    [UboWin32]::SetForegroundWindow($newWin) | Out-Null
+                    Start-Sleep -Milliseconds 150
+                    [UboWin32]::TapCtrlKey(0x4C)
+                    Start-Sleep -Milliseconds 200
+                    $fe = $AE::FocusedElement; $vp = $null
+                    if ($fe -and ($pids -contains $fe.Current.ProcessId) -and $fe.TryGetCurrentPattern($valPat, [ref]$vp) -and $vp) {
+                        $vp.SetValue('chrome://extensions')
+                        Start-Sleep -Milliseconds 120
+                        [UboWin32]::TapKey(0x0D)
+                    }
+                } catch { }
+            }
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    if ($targetHwnd -eq [IntPtr]::Zero -and $newWin -ne [IntPtr]::Zero) {
+        $targetHwnd = $newWin; $isNewWin = $true
+    }
+    if ($targetHwnd -eq [IntPtr]::Zero) {
+        return @{ Ok = $false; Ubo = $null; Path = $persistentDir; Reason = 'chrome://extensions window did not open' }
+    }
+
+    $closeOwned = {
+        if ($isNewWin -and [UboWin32]::IsWindow($targetHwnd)) {
+            [UboWin32]::PostMessage($targetHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        }
+    }
+
+    if ([UboWin32]::IsIconic($targetHwnd)) { [UboWin32]::ShowWindow($targetHwnd, 9) | Out-Null }
+    [UboWin32]::SetForegroundWindow($targetHwnd) | Out-Null
+
+    $findExtButtons = {
+        $hitLoad = $null; $hitDev = $null
+        [UboWin32]::Nudge($targetHwnd)
+        $roots = New-Object System.Collections.Generic.List[IntPtr]
+        foreach ($rw in @([UboWin32]::ChildrenByClass($targetHwnd, 'Chrome_RenderWidgetHostHWND'))) {
+            [UboWin32]::Nudge($rw); $roots.Add($rw)
+        }
+        $roots.Add($targetHwnd)
+        foreach ($rh in $roots) {
+            try {
+                $el = $AE::FromHandle($rh)
+                if (-not $el) { continue }
+                foreach ($ctl in $el.FindAll($TS::Descendants, $ctlCond)) {
+                    $cur = $ctl.Current
+                    if (-not $cur.IsEnabled) { continue }
+                    $aid = ([string]$cur.AutomationId).Trim()
+                    $nm  = ConvertTo-UiLabel ([string]$cur.Name)
+                    if (-not $hitLoad -and ($aid -ieq 'loadUnpacked' -or ($nm -and $labels.LoadUnpacked.Contains($nm)))) {
+                        $hitLoad = $ctl
+                    } elseif (-not $hitDev -and ($aid -ieq 'devMode' -or ($nm -and $labels.DevMode.Contains($nm)))) {
+                        $hitDev = $ctl
+                    }
+                    if ($hitLoad -and $hitDev) { break }
+                }
+            } catch { }
+            if ($hitLoad) { break }
+        }
+        return @{ Load = $hitLoad; Dev = $hitDev }
+    }
+
+    # Step 1: locate Load unpacked (or enable Developer mode first, then wait for Load unpacked)
+    $loadBtn = $null; $devToggled = $false
+    $fStart = Get-Date; $fEnd = $fStart.AddSeconds(9)
+    while ((Get-Date) -lt $fEnd -and -not $loadBtn) {
+        $found = & $findExtButtons
+        if ($found.Load) {
+            $loadBtn = $found.Load
+            break
+        }
+        if ($found.Dev -and -not $devToggled) {
+            [void](Invoke-UiaActivateElement $found.Dev $targetHwnd $invPat $togPat $true)
+            $devToggled = $true
+            Start-Sleep -Milliseconds 450
+            continue
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $loadBtn) {
+        & $closeOwned
+        $why = if ($devToggled) { 'Load unpacked button did not appear after enabling Developer mode' } else { 'Developer mode / Load unpacked controls not exposed via UIA' }
+        return @{ Ok = $false; Ubo = $null; Path = $persistentDir; Reason = $why }
+    }
+
+    # Step 2: invoke Load unpacked and wait for Windows Select Folder dialog (#32770)
+    $waitDlg = {
+        param([int]$Ms)
+        $end = (Get-Date).AddMilliseconds($Ms)
+        while ((Get-Date) -lt $end) {
+            $curPids = @(Get-ExePids $B.Exe)
+            foreach ($d in [UboWin32]::TopByClass('#32770')) {
+                if ($beforeDlgs.Contains($d.ToInt64())) { continue }
+                if (($curPids -contains ([UboWin32]::PidOf($d))) -or ([UboWin32]::GetWindow($d, 4) -eq $targetHwnd)) { return $d }
+            }
+            Start-Sleep -Milliseconds 150
+        }
+        return [IntPtr]::Zero
+    }
+
+    $dlg = [IntPtr]::Zero
+    $ip = $null
+    try {
+        if ($loadBtn.TryGetCurrentPattern($invPat, [ref]$ip) -and $ip) {
+            $ip.Invoke()
+            $dlg = & $waitDlg 2500
+        }
+    } catch { }
+    if ($dlg -eq [IntPtr]::Zero) {
+        [void](Invoke-UiaActivateElement $loadBtn $targetHwnd $invPat $togPat $false)
+        $dlg = & $waitDlg 2500
+    }
+    if ($dlg -eq [IntPtr]::Zero) {
+        & $closeOwned
+        return @{ Ok = $false; Ubo = $null; Path = $persistentDir; Reason = 'Select Folder dialog did not open' }
+    }
+
+    # Step 3: populate #32770 Select Folder edit box (1152 for FOS_PICKFOLDERS, 1148 fallback)
+    Start-Sleep -Milliseconds 180
+    [UboWin32]::SetForegroundWindow($dlg) | Out-Null
+    $edit = [UboWin32]::FindChildEditById($dlg, 1152)
+    if ($edit -eq [IntPtr]::Zero) { $edit = [UboWin32]::FindChildEditById($dlg, 1148) }
+    $filled = $false
+    if ($edit -ne [IntPtr]::Zero) {
+        [UboWin32]::SetText($edit, $persistentDir)
+        Start-Sleep -Milliseconds 120
+        $filled = (([UboWin32]::TextOf($edit)).TrimEnd('\') -ieq $persistentDir)
+        if (-not $filled) {
+            try {
+                $vp = $null; $ee = $AE::FromHandle($edit)
+                if ($ee -and $ee.TryGetCurrentPattern($valPat, [ref]$vp) -and $vp) {
+                    $vp.SetValue($persistentDir); Start-Sleep -Milliseconds 120
+                    $filled = (([UboWin32]::TextOf($edit)).TrimEnd('\') -ieq $persistentDir)
+                }
+            } catch { }
+        }
+    } else {
+        foreach ($cid in @('1152','1148')) {
+            try {
+                $de = $AE::FromHandle($dlg)
+                $ec = New-Object System.Windows.Automation.AndCondition (
+                    (New-Object System.Windows.Automation.PropertyCondition ($AE::ControlTypeProperty, $CT::Edit)),
+                    (New-Object System.Windows.Automation.PropertyCondition ($AE::AutomationIdProperty, $cid))
+                )
+                $ee = $de.FindFirst($TS::Descendants, $ec)
+                $vp = $null
+                if ($ee -and $ee.TryGetCurrentPattern($valPat, [ref]$vp) -and $vp) {
+                    $vp.SetValue($persistentDir); $filled = $true; break
+                }
+            } catch { }
+        }
+    }
+    if (-not $filled) {
+        [UboWin32]::PostMessage($dlg, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        & $closeOwned
+        return @{ Ok = $false; Ubo = $null; Path = $persistentDir; Reason = 'could not set Select Folder dialog path' }
+    }
+
+    $waitDlgClosed = {
+        param([int]$Ms)
+        $end = (Get-Date).AddMilliseconds($Ms)
+        while ((Get-Date) -lt $end) {
+            if (-not [UboWin32]::IsWindow($dlg) -or -not [UboWin32]::IsWindowVisible($dlg)) { return $true }
+            Start-Sleep -Milliseconds 120
+        }
+        return $false
+    }
+    $selBtn = [UboWin32]::GetDlgItem($dlg, 1)
+    if ($selBtn -ne [IntPtr]::Zero) { [UboWin32]::PostMessage($selBtn, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }
+    $closed = & $waitDlgClosed 1500
+    if (-not $closed -and $selBtn -ne [IntPtr]::Zero) {
+        [UboWin32]::PostMessage($dlg, 0x0111, [IntPtr]1, $selBtn) | Out-Null
+        $closed = & $waitDlgClosed 1200
+    }
+    if (-not $closed) {
+        [UboWin32]::SetForegroundWindow($dlg) | Out-Null
+        Start-Sleep -Milliseconds 100
+        [UboWin32]::TapKey(0x0D)
+        $closed = & $waitDlgClosed 1200
+    }
+    if (-not $closed -and [UboWin32]::IsWindow($dlg)) {
+        [UboWin32]::PostMessage($dlg, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        & $closeOwned
+        return @{ Ok = $false; Ubo = $null; Path = $persistentDir; Reason = 'Select Folder dialog did not confirm' }
+    }
+
+    # Step 4: verify extension registered in Preferences / Secure Preferences
+    $newUbo = $null
+    $vEnd = (Get-Date).AddSeconds(6)
+    while ((Get-Date) -lt $vEnd) {
+        if ($B.UserDataDir) {
+            $cur = Find-InstalledChromiumUbo $B.UserDataDir $B.ProfileDir
+            if (Test-ChromiumUboMatch $cur $PrevUbo $SinceUtc $AllowSameIfNewer $true) {
+                $newUbo = $cur
+                break
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+
+    # Give Chromium a moment to flush Secure Preferences before closing the temporary window
+    Start-Sleep -Milliseconds $(if ($wasRunning) { 250 } else { 850 })
+    & $closeOwned
+
+    if ($newUbo) {
+        return @{ Ok = $true; Ubo = $newUbo; Path = $persistentDir; Reason = $null }
+    }
+    return @{ Ok = $false; Ubo = $null; Path = $persistentDir; Reason = 'extension not detected after Select Folder' }
+}
+
+function Install-EdgeStoreViaUia($B, [int]$Seconds, [string]$Label, $PrevUbo = $null, [DateTime]$SinceUtc = [DateTime]::UtcNow, [bool]$AllowSameIfNewer = $false) {
+    # Programmatic Edge Add-ons store install (zero Developer mode, zero download dialog,
+    # self-updates from Edge CDN): opens the detail page, clicks Get, auto-confirms Add extension.
+    if (-not [Environment]::UserInteractive) { return @{ Ok = $false; Ubo = $null; Reason = 'non-interactive session' } }
+    if ($NoUiAutomation) { return @{ Ok = $false; Ubo = $null; Reason = 'UIA disabled by -NoUiAutomation' } }
+    try {
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase -ErrorAction Stop
+        Initialize-UboWin32
+        try { [UboWin32]::SetProcessDPIAware() | Out-Null } catch { }
+    } catch {
+        return @{ Ok = $false; Ubo = $null; Reason = "UI Automation unavailable ($($_.Exception.Message))" }
+    }
+
+    $AE      = [System.Windows.Automation.AutomationElement]
+    $TS      = [System.Windows.Automation.TreeScope]
+    $CT      = [System.Windows.Automation.ControlType]
+    $btnCond = New-Object System.Windows.Automation.PropertyCondition ($AE::ControlTypeProperty, $CT::Button)
+    $invPat  = [System.Windows.Automation.InvokePattern]::Pattern
+    $extLbl  = Get-ExtensionsUiLabels
+    $cfmLbl  = Get-CrxConfirmLabels
+
+    $beforePids = @(Get-ExePids $B.Exe)
+    $wasRunning = ($beforePids.Count -gt 0)
+    $beforeWins = New-Object 'System.Collections.Generic.HashSet[int64]'
+    foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
+        if ($beforePids -contains ([UboWin32]::PidOf($h))) { [void]$beforeWins.Add($h.ToInt64()) }
+    }
+
+    Write-Tag 'WAIT' ("{0}: installing uBlock Origin programmatically via Edge Add-ons..." -f $Label) 'Cyan'
+    $script:WaitSaid = $true
+
+    Start-BrowserWithArg $B @('--new-window', ('"{0}"' -f $EDGE_STORE))
+
+    $targetHwnd = [IntPtr]::Zero; $isNewWin = $false
+    $wEnd = (Get-Date).AddSeconds(6)
+    while ((Get-Date) -lt $wEnd -and $targetHwnd -eq [IntPtr]::Zero) {
+        $pids = @(Get-ExePids $B.Exe)
+        foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
+            if ($pids -notcontains ([UboWin32]::PidOf($h))) { continue }
+            if (-not $beforeWins.Contains($h.ToInt64())) { $targetHwnd = $h; $isNewWin = $true; break }
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    $closeOwned = {
+        if ($isNewWin -and [UboWin32]::IsWindow($targetHwnd)) {
+            [UboWin32]::PostMessage($targetHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        }
+    }
+
+    $clickedGet = $false; $clickedAdd = $false
+    $deadline = (Get-Date).AddSeconds([math]::Max(10, [math]::Min(25, $Seconds)))
+    while ((Get-Date) -lt $deadline) {
+        if ($B.UserDataDir) {
+            $cur = Find-InstalledChromiumUbo $B.UserDataDir $B.ProfileDir
+            if (Test-ChromiumUboMatch $cur $PrevUbo $SinceUtc $AllowSameIfNewer $true) {
+                Start-Sleep -Milliseconds $(if ($wasRunning) { 250 } else { 800 })
+                & $closeOwned
+                return @{ Ok = $true; Ubo = $cur; Reason = $null }
+            }
+        }
+        $pids = @(Get-ExePids $B.Exe)
+        foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
+            if ($pids -notcontains ([UboWin32]::PidOf($h))) { continue }
+            $isNew = -not $beforeWins.Contains($h.ToInt64())
+            [UboWin32]::Nudge($h)
+            $roots = New-Object System.Collections.Generic.List[IntPtr]
+            foreach ($rw in @([UboWin32]::ChildrenByClass($h, 'Chrome_RenderWidgetHostHWND'))) {
+                [UboWin32]::Nudge($rw); $roots.Add($rw)
+            }
+            $roots.Add($h)
+            foreach ($rh in $roots) {
+                try {
+                    $el = $AE::FromHandle($rh)
+                    if (-not $el) { continue }
+                    foreach ($btn in $el.FindAll($TS::Descendants, $btnCond)) {
+                        $cur = $btn.Current
+                        if (-not $cur.IsEnabled) { continue }
+                        $n = ConvertTo-UiLabel ([string]$cur.Name)
+                        if (-not $n) { continue }
+                        if (-not $clickedAdd -and ($cfmLbl.Exact.Contains($n) -or ($isNew -and $clickedGet -and $cfmLbl.Short.Contains($n)))) {
+                            [void](Invoke-UiaActivateElement $btn $h $invPat $invPat $false)
+                            $clickedAdd = $true
+                            break
+                        }
+                        if (-not $clickedGet -and $isNew -and $extLbl.StoreGet.Contains($n)) {
+                            [void](Invoke-UiaActivateElement $btn $h $invPat $invPat $false)
+                            $clickedGet = $true
+                            Start-Sleep -Milliseconds 350
+                            break
+                        }
+                    }
+                } catch { }
+                if ($clickedAdd) { break }
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    & $closeOwned
+    $why = if (-not $clickedGet) { 'Edge Add-ons Get button not found via UIA' }
+           elseif (-not $clickedAdd) { 'Add extension prompt not confirmed via UIA' }
+           else { 'extension not detected after Edge Add-ons install' }
+    return @{ Ok = $false; Ubo = $null; Reason = $why }
+}
+
 function Open-CrxWithAutoConfirm($B, [string]$CrxPath, [int]$Seconds, $PrevUbo = $null, [DateTime]$SinceUtc = [DateTime]::UtcNow, [bool]$AllowSameIfNewer = $false, [bool]$AllowSame = $false) {
     # Opens a signed CRX and, when -NoConfirm is active, invokes the browser's own
-    # "Add extension" button over UI Automation. Exits early if the extension installs
-    # while polling (e.g. user clicked manually). Never touches browser processes.
+    # "Add extension" button over UI Automation. Also watches for #32770 Save As dialogs
+    # or duplicate .crx downloads so Chromium download prompts are cancelled immediately
+    # instead of stalling or cascading into a second channel. Never touches browser processes.
     $beforeWins = New-Object 'System.Collections.Generic.HashSet[int64]'
-    $hasUia = (-not $RequireConfirm) -and $NoConfirm -and (-not $NoUiAutomation) -and [Environment]::UserInteractive
+    $beforeDlgs = New-Object 'System.Collections.Generic.HashSet[int64]'
+    $crxLeaf    = Split-Path $CrxPath -Leaf
+    $beforeDls  = Get-CrxDownloadSnapshot $crxLeaf
+    $hasWin32   = $false
+    $hasUia     = (-not $RequireConfirm) -and $NoConfirm -and (-not $NoUiAutomation) -and [Environment]::UserInteractive
+    if ([Environment]::UserInteractive) {
+        try {
+            Initialize-UboWin32
+            $hasWin32 = $true
+            foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) { [void]$beforeWins.Add($h.ToInt64()) }
+            foreach ($d in [UboWin32]::TopByClass('#32770')) { [void]$beforeDlgs.Add($d.ToInt64()) }
+        } catch { $hasWin32 = $false }
+    }
     if ($hasUia) {
         try {
             Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase -ErrorAction Stop
-            Initialize-UboWin32
-            foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
-                [void]$beforeWins.Add($h.ToInt64())
-            }
         } catch { $hasUia = $false }
     }
     Start-BrowserWithArg $B @(('"{0}"' -f $CrxPath))
-    if (-not $hasUia) { return @{ Clicked = $false; Method = 'user'; Ubo = $null } }
+    if (-not $hasUia) { return @{ Clicked = $false; Method = 'user'; Ubo = $null; BlockedByDownload = $false; Reason = $null } }
 
     $AE      = [System.Windows.Automation.AutomationElement]
     $TS      = [System.Windows.Automation.TreeScope]
@@ -1731,10 +2282,28 @@ function Open-CrxWithAutoConfirm($B, [string]$CrxPath, [int]$Seconds, $PrevUbo =
         if ($B.UserDataDir -and ($tick % 2 -eq 0)) {
             $curUbo = Find-InstalledChromiumUbo $B.UserDataDir $B.ProfileDir
             if (Test-ChromiumUboMatch $curUbo $PrevUbo $SinceUtc $AllowSameIfNewer $AllowSame) {
-                return @{ Clicked = $false; Method = 'detected'; Ubo = $curUbo }
+                return @{ Clicked = $false; Method = 'detected'; Ubo = $curUbo; BlockedByDownload = $false; Reason = $null }
             }
         }
         $pids = @(Get-ExePids $B.Exe)
+        if ($hasWin32) {
+            foreach ($d in [UboWin32]::TopByClass('#32770')) {
+                if ($beforeDlgs.Contains($d.ToInt64())) { continue }
+                if ($pids -contains ([UboWin32]::PidOf($d))) {
+                    # Cancel browser-spawned Save As dialog (WM_CLOSE) and abort CLI .crx launch.
+                    try { [void][UboWin32]::PostMessage($d, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) } catch { }
+                    return @{ Clicked = $false; Method = 'download-dialog'; Ubo = $null; BlockedByDownload = $true; Reason = 'browser opened a Save As dialog instead of Add extension' }
+                }
+            }
+        }
+        if ($tick % 3 -eq 0) {
+            $curDls = Get-CrxDownloadSnapshot $crxLeaf
+            foreach ($name in $curDls) {
+                if (-not $beforeDls.Contains($name)) {
+                    return @{ Clicked = $false; Method = 'download-file'; Ubo = $null; BlockedByDownload = $true; Reason = "browser downloaded $name into Downloads instead of installing" }
+                }
+            }
+        }
         foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
             if ($pids -notcontains ([UboWin32]::PidOf($h))) { continue }
             $isNew = -not $beforeWins.Contains($h.ToInt64())
@@ -1759,7 +2328,7 @@ function Open-CrxWithAutoConfirm($B, [string]$CrxPath, [int]$Seconds, $PrevUbo =
                         try {
                             if ($btn.TryGetCurrentPattern($invPat, [ref]$ip) -and $ip) { $ip.Invoke() }
                             else { $btn.SetFocus(); [UboWin32]::TapKey(0x0D) }
-                            return @{ Clicked = $true; Method = 'UIA'; Ubo = $null }
+                            return @{ Clicked = $true; Method = 'UIA'; Ubo = $null; BlockedByDownload = $false; Reason = $null }
                         } catch { }
                     }
                 } catch { }
@@ -1767,7 +2336,7 @@ function Open-CrxWithAutoConfirm($B, [string]$CrxPath, [int]$Seconds, $PrevUbo =
         }
         Start-Sleep -Milliseconds 200
     }
-    return @{ Clicked = $false; Method = 'UIA'; Ubo = $null }
+    return @{ Clicked = $false; Method = 'UIA'; Ubo = $null; BlockedByDownload = $false; Reason = $null }
 }
 
 function Initialize-UboWin32 {
@@ -2633,6 +3202,7 @@ $recordStamp = {
 $policyOk = 0; $installedOk = 0; $prompted = 0; $unpackedOk = 0
 $restoredOk = 0; $restoreFailed = 0; $skipped = 0; $idx = 0; $alreadyOk = 0; $selfUpd = 0
 $unconfirmedCrx = $null; $needAdminHint = $false; $needFallbackNote = $false
+$crxBlockedByDownload = $false
 
 foreach ($b in $work) {
     $idx++
@@ -2704,7 +3274,6 @@ foreach ($b in $work) {
         $useSelfUpdate = $false
         $installedThis = $false
         $triedCrx = $false
-        $unchangedThis = $false
         $pendingNextStart = $false
         $installNote = ''
 
@@ -2794,81 +3363,170 @@ foreach ($b in $work) {
             }
         }
 
-        # Open channels one at a time and wait for the browser to confirm the install.
-        # The next channel's CRX is only downloaded if the previous one failed or timed out.
+        # Programmatic install for policy-less Chromium browsers (Turbo, Opera, Cent, Thorium, Yandex).
+        # When CLI .crx would pop a Save As / download dialog (Chromium 137+ or prompt_for_download),
+        # install programmatically via UI Automation instead of opening a .crx file:
+        #   1) chrome://extensions -> Developer mode ON -> Load unpacked -> #32770 Select Folder
+        #      (persistent folder %LOCALAPPDATA%\InstalluBlock\uBlock0-chromium, updated in place)
+        #   2) Edge Add-ons detail page -> click Get -> auto-confirm Add extension (-UseStore or fallback)
         if ($crxChannels.Count -gt 0) {
-            foreach ($chName in $crxChannels) {
-                $cand = $null
-                try { $cand = Get-CrxFromChannel $chName $latest }
-                catch {
-                    Write-Warn ("{0}: {1} CRX unavailable ({2})" -f $label, $chName, $_.Exception.Message)
-                    continue
+            $prefFlags      = Get-ChromiumPrefFlags $b
+            $blockReason    = Get-CrxCliBlockReason $b $prefFlags
+            $preferStore    = [bool]$UseStore -or ($b.Id -eq 'turbo' -and $Channel -eq 'Edge')
+            $allowSameNewer = ($b.Action -eq 'Reinstall')
+            $allowStoreAuto = ($Channel -ne 'GitHub') -and (-not $b.UboInfo -or $b.UboInfo.Id -eq $EDGE_ID)
+            $runAutoProg    = ($blockReason -and -not $RequireConfirm) -or ($UseStore -and -not $RequireConfirm)
+            $progTried      = $false
+            $blockedThis    = $false
+            $firstCrx       = $null
+
+            if ($runAutoProg) {
+                $progTried = $true
+                $crxBlockedByDownload = $true
+                if ($blockReason) {
+                    Write-Warn ("{0}: {1} - installing programmatically via UI Automation" -f $label, $blockReason)
                 }
-                if (-not $cand) { continue }
-                $triedCrx = $true
-                $promptUtc = [DateTime]::UtcNow
-                $allowSameNewer = ($b.Action -eq 'Reinstall')
-                $allowSame = ($cand.Channel -eq 'edge-cdn')
-                # UIA is best-effort and shares the single $WaitSec budget with Wait-ForChromiumUbo.
-                $opened = @{ Clicked = $false; Method = 'user'; Ubo = $null }
-                try { $opened = Open-CrxWithAutoConfirm $b $cand.Path $WaitSec $b.UboInfo $promptUtc $allowSameNewer $allowSame }
-                catch { Write-Warn ("{0}: UI Automation unavailable ({1}); confirm the prompt in the browser" -f $label, $_.Exception.Message) }
-                $crxUsed = $cand.Path
-                $autoTag = if ($opened.Clicked) { ', auto-confirmed (UIA)' } else { '' }
-                $installNote = "opened $(Split-Path $cand.Path -Leaf) ($($cand.Channel)$autoTag)"
-                $newUbo = $opened.Ubo
-                $remSec = [math]::Max(1, [int][math]::Ceiling($WaitSec - ([DateTime]::UtcNow - $promptUtc).TotalSeconds))
-                if ($newUbo) {
-                    Start-Sleep -Milliseconds 300
-                } else {
-                    $newUbo = Wait-ForChromiumUbo $b $b.UboInfo $remSec $label $promptUtc $allowSameNewer $allowSame
-                }
-                $waitBudget = $remSec
-                $beforeId  = if ($b.UboInfo) { $b.UboInfo.Id } else { $null }
-                $beforeVer = if ($b.UboInfo) { $b.UboInfo.Version } else { $null }
-                $afterId   = if ($newUbo) { $newUbo.Id } else { $null }
-                $afterVer  = if ($newUbo) { $newUbo.Version } else { $null }
-                $idOk = ($afterId -and $afterId -eq $cand.ExtId)
-                $grew = $false
-                if ($afterVer) {
-                    if (-not $beforeVer) { $grew = $true }
-                    else {
-                        $bc = ConvertTo-UboVersion $beforeVer; $ac = ConvertTo-UboVersion $afterVer
-                        if ($ac -and $bc -and $ac -gt $bc) { $grew = $true }
+                if ($preferStore -and $allowStoreAuto) {
+                    $stRes = Install-EdgeStoreViaUia $b $WaitSec $label $b.UboInfo $promptUtc $allowSameNewer
+                    if ($stRes.Ok -and $stRes.Ubo) {
+                        $ubo = $stRes.Ubo; $installedOk++; $installedThis = $true
+                        $installNote = "installed $($ubo.Version) via edge-store (UIA, self-updates from CDN)"
+                    } else {
+                        Write-Warn ("{0}: Edge Add-ons UIA install failed ({1})" -f $label, $stRes.Reason)
                     }
                 }
-                if ($newUbo -and $idOk -and ($grew -or $allowSameIfNewer)) {
-                    $ubo = $newUbo; $installedOk++; $installedThis = $true
-                    $chan = Get-UpdateChannel $ubo
-                    $suffix = if ($chan -in @('github-cdn','edge-cdn','cws-cdn','amo-cdn')) { ' (self-updates from CDN)' }
-                              elseif ($chan -eq 'local') { ' (unpacked build: update manually)' } else { '' }
-                    $installNote = "installed $($ubo.Version) via $($cand.Channel)$suffix"
-                    break
+                if (-not $installedThis -and -not $UseStore) {
+                    $unRes = Install-ChromiumUnpackedViaUia $b $latest $label $b.UboInfo $promptUtc $allowSameNewer
+                    if ($unRes.Ok -and $unRes.Ubo) {
+                        $ubo = $unRes.Ubo; $unpackedOk++; $installedThis = $true
+                        $installNote = "installed $($ubo.Version) programmatically (unpacked via chrome://extensions UIA)"
+                    } else {
+                        Write-Warn ("{0}: chrome://extensions UIA install failed ({1})" -f $label, $unRes.Reason)
+                        if (-not $preferStore -and $allowStoreAuto) {
+                            $stRes = Install-EdgeStoreViaUia $b $WaitSec $label $b.UboInfo $promptUtc $allowSameNewer
+                            if ($stRes.Ok -and $stRes.Ubo) {
+                                $ubo = $stRes.Ubo; $installedOk++; $installedThis = $true
+                                $installNote = "installed $($ubo.Version) via edge-store fallback (UIA, self-updates from CDN)"
+                            } else {
+                                Write-Warn ("{0}: Edge Add-ons UIA fallback failed ({1})" -f $label, $stRes.Reason)
+                            }
+                        }
+                    }
                 }
-                if ($newUbo -and $idOk -and -not $grew) {
-                    # The channel has no newer build (Edge Add-ons publishes stable only).
-                    $ubo = $newUbo; $unchangedThis = $true; $installedThis = $true; $alreadyOk++
-                    $installNote = "already $($ubo.Version) via $($cand.Channel) (channel serves no newer build)"
-                    break
-                }
-                if ($newUbo -and -not $idOk -and $beforeId) {
-                    Write-Warn ("{0}: {1} would add a second uBlock (id {2}) - skipped" -f $label, $cand.Channel, $cand.ExtId)
-                } else {
-                    Write-Warn ("{0}: {1} not confirmed within {2}s - trying next channel" -f $label, $cand.Channel, $waitBudget)
+                $triedCrx = $true
+                if (-not $installedThis -and -not $ubo) {
+                    $skipped++
+                    if (-not $SkipRestore) { $restoreFailed++ }
+                    $needFallbackNote = $false
+                    Write-Warn ("{0}: programmatic install did not complete (no download dialog triggered)" -f $label)
+                    continue
                 }
             }
-            if (-not $triedCrx) {
-                $src = Get-UnpackedBuild $latest
-                if (-not $b.Running) { Start-BrowserWithArg $b ('"--load-extension=' + $src + '"') }
-                $unpackedOk++
-                $installNote = "CRX unavailable; unpacked staged at $src"
-            } elseif (-not $installedThis -and -not $ubo) {
-                $prompted++; $unconfirmedCrx = $crxUsed
-                if (-not $SkipRestore) { $restoreFailed++ }
-                Write-Warn ("{0}: no channel confirmed the install; confirm it, then run -RestoreOnly" -f $label)
-                continue
-            } elseif (-not $installedThis) {
-                $prompted++; $unconfirmedCrx = $crxUsed
+
+            if (-not $progTried) {
+                for ($chIdx = 0; $chIdx -lt $crxChannels.Count; $chIdx++) {
+                    $chName  = $crxChannels[$chIdx]
+                    $hasNext = ($chIdx -lt ($crxChannels.Count - 1))
+                    $cand = $null
+                    try { $cand = Get-CrxFromChannel $chName $latest }
+                    catch {
+                        Write-Warn ("{0}: {1} CRX unavailable ({2})" -f $label, $chName, $_.Exception.Message)
+                        continue
+                    }
+                    if (-not $cand) { continue }
+                    $triedCrx = $true
+                    if ($cand.Path -and -not $firstCrx) { $firstCrx = $cand.Path }
+                    $crxUsed = $firstCrx
+                    $promptUtc = [DateTime]::UtcNow
+                    $allowSame = ($cand.Channel -eq 'edge-cdn')
+                    # UIA is best-effort and shares the single $WaitSec budget with Wait-ForChromiumUbo.
+                    $opened = @{ Clicked = $false; Method = 'user'; Ubo = $null; BlockedByDownload = $false; Reason = $null }
+                    try { $opened = Open-CrxWithAutoConfirm $b $cand.Path $WaitSec $b.UboInfo $promptUtc $allowSameNewer $allowSame }
+                    catch { Write-Warn ("{0}: UI Automation unavailable ({1}); confirm the prompt in the browser" -f $label, $_.Exception.Message) }
+                    if ($opened.BlockedByDownload) {
+                        $blockedThis = $true; $crxBlockedByDownload = $true
+                        Write-Warn ("{0}: {1} - switching to programmatic chrome://extensions install" -f $label, $opened.Reason)
+                        $unRes = Install-ChromiumUnpackedViaUia $b $latest $label $b.UboInfo $promptUtc $allowSameNewer
+                        if ($unRes.Ok -and $unRes.Ubo) {
+                            $ubo = $unRes.Ubo; $unpackedOk++; $installedThis = $true
+                            $installNote = "installed $($ubo.Version) programmatically (unpacked via chrome://extensions UIA)"
+                            break
+                        }
+                        Write-Warn ("{0}: chrome://extensions UIA install failed ({1})" -f $label, $unRes.Reason)
+                        if ($allowStoreAuto) {
+                            $stRes = Install-EdgeStoreViaUia $b $WaitSec $label $b.UboInfo $promptUtc $allowSameNewer
+                            if ($stRes.Ok -and $stRes.Ubo) {
+                                $ubo = $stRes.Ubo; $installedOk++; $installedThis = $true
+                                $installNote = "installed $($ubo.Version) via edge-store fallback (UIA, self-updates from CDN)"
+                                break
+                            }
+                        }
+                        break
+                    }
+                    $autoTag = if ($opened.Clicked) { ', auto-confirmed (UIA)' } else { '' }
+                    $installNote = "opened $(Split-Path $cand.Path -Leaf) ($($cand.Channel)$autoTag)"
+                    $newUbo = $opened.Ubo
+                    $remSec = [math]::Max(1, [int][math]::Ceiling($WaitSec - ([DateTime]::UtcNow - $promptUtc).TotalSeconds))
+                    if ($newUbo) {
+                        Start-Sleep -Milliseconds 300
+                    } else {
+                        $newUbo = Wait-ForChromiumUbo $b $b.UboInfo $remSec $label $promptUtc $allowSameNewer $allowSame
+                    }
+                    $elapsedSec = [math]::Max(1, [int][math]::Round(([DateTime]::UtcNow - $promptUtc).TotalSeconds))
+                    $beforeId  = if ($b.UboInfo) { $b.UboInfo.Id } else { $null }
+                    $beforeVer = if ($b.UboInfo) { $b.UboInfo.Version } else { $null }
+                    $afterId   = if ($newUbo) { $newUbo.Id } else { $null }
+                    $afterVer  = if ($newUbo) { $newUbo.Version } else { $null }
+                    $idOk = if ($newUbo -and $newUbo.IsUnpacked) { $true } else { [bool]($afterId -and $afterId -eq $cand.ExtId) }
+                    $grew = $false
+                    if ($afterVer) {
+                        if (-not $beforeVer) { $grew = $true }
+                        else {
+                            $bc = ConvertTo-UboVersion $beforeVer; $ac = ConvertTo-UboVersion $afterVer
+                            if ($ac -and $bc -and $ac -gt $bc) { $grew = $true }
+                        }
+                    }
+                    if ($newUbo -and $idOk -and ($grew -or $allowSameIfNewer)) {
+                        $ubo = $newUbo; $installedOk++; $installedThis = $true
+                        $chan = Get-UpdateChannel $ubo
+                        $suffix = if ($chan -in @('github-cdn','edge-cdn','cws-cdn','amo-cdn')) { ' (self-updates from CDN)' }
+                                  elseif ($chan -eq 'local') { ' (unpacked build: update via InstalluBlock.ps1)' } else { '' }
+                        $installNote = "installed $($ubo.Version) via $($cand.Channel)$suffix"
+                        break
+                    }
+                    if ($newUbo -and $idOk -and -not $grew) {
+                        # The channel has no newer build (Edge Add-ons publishes stable only).
+                        $ubo = $newUbo; $installedThis = $true; $alreadyOk++
+                        $installNote = "already $($ubo.Version) via $($cand.Channel) (channel serves no newer build)"
+                        break
+                    }
+                    if ($newUbo -and -not $idOk -and $beforeId) {
+                        Write-Warn ("{0}: {1} would add a second uBlock (id {2}) - skipped" -f $label, $cand.Channel, $cand.ExtId)
+                    } elseif ($hasNext) {
+                        Write-Warn ("{0}: {1} not confirmed within {2}s - trying next channel" -f $label, $cand.Channel, $elapsedSec)
+                    } else {
+                        Write-Warn ("{0}: {1} not confirmed within {2}s" -f $label, $cand.Channel, $elapsedSec)
+                    }
+                }
+                if (-not $triedCrx) {
+                    $src = Get-UnpackedBuild $latest
+                    if (-not $b.Running) { Start-BrowserWithArg $b ('"--load-extension=' + $src + '"') }
+                    $unpackedOk++
+                    $installNote = "CRX unavailable; unpacked staged at $src"
+                } elseif (-not $installedThis -and -not $ubo) {
+                    if ($blockedThis) {
+                        $skipped++
+                        if (-not $SkipRestore) { $restoreFailed++ }
+                        Write-Warn ("{0}: programmatic install did not complete (no download dialog triggered)" -f $label)
+                    } else {
+                        $prompted++; $unconfirmedCrx = $crxUsed
+                        if (-not $SkipRestore) { $restoreFailed++ }
+                        Write-Warn ("{0}: no channel confirmed the install; confirm it, then run -RestoreOnly" -f $label)
+                    }
+                    continue
+                } elseif (-not $installedThis) {
+                    $prompted++; $unconfirmedCrx = $crxUsed
+                }
             }
         }
 
@@ -2988,7 +3646,7 @@ Write-Step ("uBlock Origin {0} - {1}" -f $latest, ($parts -join ', ')) 100
 # Advice lines appear ONLY for the specific step that actually failed.
 # A clean success ends with the summary line and the version/time line - zero NOTEs.
 if ($unconfirmedCrx) {
-    Write-Tag 'NOTE' "if the browser did not prompt, drag onto chrome://extensions: $unconfirmedCrx" 'Cyan'
+    Write-Tag 'NOTE' "drag onto chrome://extensions to finish installing: $unconfirmedCrx" 'Cyan'
 }
 if ($needFallbackNote -and $restoreFailed -gt 0) {
     $clip = ''
@@ -2998,7 +3656,7 @@ if ($needFallbackNote -and $restoreFailed -gt 0) {
 if ($needAdminHint -and $restoreFailed -gt 0) {
     Write-Warn 'run elevated to write HKLM policies and adminSettings silently'
 }
-if (($prompted -gt 0 -or $unconfirmedCrx) -and $NoConfirm -and -not $RequireConfirm) {
+if (($prompted -gt 0 -or $unconfirmedCrx) -and $NoConfirm -and -not $RequireConfirm -and -not $crxBlockedByDownload) {
     Write-Warn 'pass -RequireConfirm to confirm the Add extension prompt manually'
 }
 if ($skipped -gt 0 -or $restoreFailed -gt 0) {
