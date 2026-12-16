@@ -77,6 +77,33 @@ By default, Windows LTSC editions, Windows Server, and custom stripped Windows b
 
 It runs automatically as part of the default optimization set. If a newer WinGet version is found in the official GitHub repository, it will automatically update it.
 
+## Install uBlock Origin
+
+With Manifest V2 removed from Google Chrome 139+ and the Chrome Web Store, [InstalluBlock.ps1](tools/InstalluBlock.ps1) installs or updates [uBlock Origin](https://github.com/gorhill/uBlock) across every detected MV2-capable browser on the machine — both standard installations and running portable builds — without restarting any browser.
+
+Like `InstallWinget.ps1`, it queries only the single newest published release from [gorhill/uBlock/releases](https://github.com/gorhill/uBlock/releases) (`?per_page=1`, or `/releases/latest` with `-Stable`), falling back to the releases Atom feed when the GitHub API is rate-limited or unreachable, and to [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/ublock-origin/odfafepnkmbhccpbejgmiehpchacaeak) if GitHub cannot be reached. Since 1.75.0, the signed GitHub `.chromium.crx` carries a jsDelivr `update_url` (`dist/chromium/update.xml`), so both the GitHub CRX and the Edge Add-ons CRX self-update automatically; only unpacked `.chromium.zip` fallbacks are updated manually.
+
+- **Policy-capable Chromium** (Microsoft Edge, Brave, Vivaldi, Chromium): writes `ExtensionInstallForcelist` (Edge Add-ons feed) and `adminSettings` silently to `HKLM` when elevated (or `HKCU` when writable). Existing Edge-store builds are held during GitHub prereleases since the store publishes stable builds only.
+- **Other Chromium & portable builds** (Turbo Browser, Cent Browser, Opera / Opera GX, Thorium, Supermium, Yandex Browser): opens the signed GitHub `.chromium.crx` (Edge Add-ons CRX fallback, downloaded lazily) and auto-accepts the *Add extension* prompt via Windows UI Automation. Pass `-RequireConfirm` to confirm manually.
+- **Firefox & Gecko forks** (Firefox, LibreWolf, Waterfox, Floorp, Zen Browser): writes `distribution\policies.json` (`force_installed` from AMO + `adminSettings`), falling back to the signed `.xpi` and a per-user `HKCU\SOFTWARE\Mozilla\ManagedStorage` manifest when non-elevated.
+- **Google Chrome 139+**: skipped automatically because MV2 was removed upstream (use uBlock Origin Lite instead).
+
+Running portable browsers are discovered from active processes (deduplicated to one target per executable) and their real `User Data` folder is resolved from `--user-data-dir`, the `crashpad-handler` child process, verified portable layouts, or `%LOCALAPPDATA%` — never dropping an `Extensions` folder beside the executable. The script downloads the recommended settings backup from the [RU AdList wiki](https://github.com/easylist/ruadlist/wiki/RU-Adlist-links) (cached for the day in `%LOCALAPPDATA%\InstalluBlock`, with a built-in 2026.2 fallback), sets `cloudStorageEnabled = true`, and imports it programmatically via managed storage, live CDP (`DevToolsActivePort` / `--remote-debugging-port`), a temporary headless CDP session when closed, or Windows UI Automation. Only the extension reloads; open tabs and windows stay untouched.
+
+It runs automatically as part of [Optimize.ps1](tools/Optimize.ps1), right after `InstallWinget.ps1` and before `TweakDrives.ps1`. It works on PowerShell 5.1 and 7+ and is safe to run repeatedly: when every supported browser is already at or above the target version, it prints the installed version and exits without downgrading. Output is minimal (progress bar, one line per browser, script version and elapsed time); `WARN` lines print only with `-Verbose` or inside VS Code, and `NOTE` lines appear only when a step fails.
+
+```powershell
+# Standalone run (no file left behind)
+& ([ScriptBlock]::Create((irm 'https://raw.githubusercontent.com/gtumanyan/windows-tools/master/tools/InstalluBlock.ps1')))
+
+# Common local options
+.\tools\InstalluBlock.ps1 -ScanOnly        # list detected browsers, User Data, and versions
+.\tools\InstalluBlock.ps1 -Stable          # newest stable release only (/releases/latest)
+.\tools\InstalluBlock.ps1 -Browser Turbo   # target a single browser
+.\tools\InstalluBlock.ps1 -RestoreOnly     # import RU AdList + cloud settings only
+.\tools\InstalluBlock.ps1 -RequireConfirm  # leave the Add extension prompt to the user
+```
+
 ## TweakDrives: Tweak NTFS for Performance and Reliability
 
 In [TweakDrives](tools/TweakDrives.ps1), disk-class filter drivers are checked and orphaned ones removed (see [CleanDrivers](tools/CleanDrivers.ps1)), then SSD TRIM is done if SSDs are detected, SysInternals' CONTIG is used to defrag NTFS metafiles, FSUTIL is used to produce a well-balanced NTFS, performance increase with reliability increase too, for all NTFS volumes currently mounted.

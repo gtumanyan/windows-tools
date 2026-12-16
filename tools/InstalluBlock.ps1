@@ -1,173 +1,608 @@
-<#
-.SYNOPSIS
-  Downloads and installs/updates the latest uBlock Origin release and applies
-  RU AdList recommended settings without modifying browser policies.
+#Requires -Version 5.1
+# InstalluBlock.ps1  rev 1.9.7
+# Installs/updates uBlock Origin for every detected browser (installed and running portable builds).
+# Target version = most recent published release on github.com/gorhill/uBlock/releases ($releases[0]).
+# An installed build newer than that target is up to date (no warning, no downgrade); a prerelease
+# target keeps an installed stable build unless -Prerelease is given (per browser).
+# Payload       = newest signed .chromium.crx from those releases; Edge Add-ons CRX is the fallback
+#                 channel and the one whose builds self-update from the Edge CDN (update_url).
+# Safe to call from tools/Optimize.ps1 ("& $run_script"), -File, dot-source, or irm | iex.
+# Programmatically imports RU AdList settings + cloudStorageEnabled (policy/ManagedStorage,
+# live CDP, temporary headless CDP when closed, or Windows UI Automation) with no browser restart.
+# Budget: a full run completes in under ~20 seconds (single-release API parse, day-cached
+# settings, one CRX downloaded at a time, tightened wait loops).
 
-.DESCRIPTION
-  - Resolves $ReleaseTag from the newest GitHub release (releases?per_page=1).
-  - Scans running & installed browsers and existing uBlock Origin versions first.
-  - Updates only if uBO is missing or older than $ReleaseTag (override with -Force).
-  - Fetches settings strictly from the RU AdList wiki (RU-Adlist-links).
-  - Installs without confirmation and never touches Policies registry keys or policies.json.
-
-.EXAMPLE
-  powershell -ExecutionPolicy Bypass -File .\InstalluBlock.ps1
-  powershell -ExecutionPolicy Bypass -File .\InstalluBlock.ps1 -ScanOnly
-  powershell -ExecutionPolicy Bypass -File .\InstalluBlock.ps1 -RestoreOnly
-#>
 [CmdletBinding()]
 param(
-    [switch]$ScanOnly,
-    [switch]$AllBrowsers,
-    [switch]$Force,
-    [switch]$DryRun,
-    [switch]$NoInstall,
-    [switch]$RestoreOnly,
-    [switch]$SkipRestore,
-    [switch]$AllowRestart,
-    [switch]$UseUnpacked,
-    [string[]]$BrowserPath = @(),
-    [string]$WikiUrl = 'https://github.com/easylist/ruadlist/wiki/RU-Adlist-links',
-    [string]$Token = $env:GITHUB_TOKEN
+    [ValidateSet('All','Edge','Turbo','Brave','Vivaldi','Opera','Yandex','Cent','Chromium','Thorium','Chrome','Firefox','LibreWolf','Waterfox','Floorp','Zen')]
+    [string]   $Browser = 'All',
+    [string]   $Version,                                   # pin a release tag, e.g. 1.77.4
+    [ValidateSet('Auto','GitHub','Edge')]
+    [string]   $Channel = 'Auto',                          # payload source: newest GitHub release, then Edge Add-ons
+    [Alias('StableOnly')]
+    [switch]   $Stable,                                    # pick /releases/latest (stable) instead of ?per_page=1
+    [switch]   $Prerelease,                                # alias/override: include prereleases (default, like InstallWinget.ps1)
+    [switch]   $RefreshSettings,                           # re-download RU AdList settings even when today's cache exists
+    [string[]] $BrowserPath = @(),                         # extra browser exe or folder path(s)
+    [string]   $UserDataDir,                               # override User Data dir (for -Browser or missing)
+    [bool]     $Cloud = $true,                             # enable userSettings.cloudStorageEnabled
+    [bool]     $Portable = $true,                          # include portable / running-process builds
+    [bool]     $NoConfirm = $true,                         # silent install: policy where possible, auto-accept CRX on Turbo
+    [switch]   $RequireConfirm,                            # leave the browser's Add extension prompt to the user
+    [switch]   $ScanOnly,                                  # list detected browsers + User Data and exit 0
+    [switch]   $RestoreOnly,                               # only import RU AdList + cloud settings
+    [switch]   $SkipRestore,                               # install/update without importing settings
+    [switch]   $NoUiAutomation,                            # disable UI Automation fallback (policy/CDP only)
+    [int]      $DebugPort = 0,                             # optional live CDP port on 127.0.0.1
+    [int]      $WaitSec = 20,                              # seconds to wait for CRX confirmation
+    [switch]   $Force,                                     # reinstall/re-import even when already current
+    [switch]   $UseCrx,                                    # open signed CRX instead of HKLM force-list
+    [switch]   $UseUnpacked,                               # stage unpacked .chromium.zip in InstalluBlock
+    [switch]   $NoFallback,                                # Edge Add-ons only: never touch GitHub releases
+    [switch]   $Quiet,                                     # single-line updating progress bar + summary
+    [string]   $WikiUrl = 'https://github.com/easylist/ruadlist/wiki/RU-Adlist-links'
 )
 
-if ($Host.Version.Major -eq 5) {
-    # Progress bar can significantly impact cmdlet performance
-    # https://github.com/PowerShell/PowerShell/issues/2138
-    $Script:ProgressPreference = "SilentlyContinue"
-}
 $ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference    = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
-""
-"**************************************************************"
-"   InstalluBlock: Install or update uBlock Origin             "
-"**************************************************************"
-""
+$EDGE_ID      = 'odfafepnkmbhccpbejgmiehpchacaeak'
+$CWS_ID       = 'cjpalhdlnbpafiamejdnhcphjbkeiagm'
+$FF_ID        = 'uBlock0@raymondhill.net'
+$LEGACY_TYPO  = 'odafepnkmbhccpbejgmiehpchacaeak'          # 31-char typo from rev 1.4.2-1.5.1
+$EDGE_FEED    = 'https://edge.microsoft.com/extensionwebstorebase/v1/crx'   # also the Edge CDN update_url (self-updating builds)
+$EDGE_API     = 'https://microsoftedge.microsoft.com/addons/getproductdetailsbycrxid/' + $EDGE_ID
+$EDGE_CRX_URL = $EDGE_FEED + '?' + (@(
+    'response=redirect', 'prod=chromiumcrx', 'prodchannel=',
+    ('x=id%3D{0}%26installsource%3Dondemand%26uc' -f $EDGE_ID)
+) -join '&')
+$GH_RELEASES  = 'https://github.com/gorhill/uBlock/releases'
+$GH_API_BASE  = 'https://api.github.com/repos/gorhill/uBlock/releases'
+$AMO_XPI      = 'https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi'
+$UA           = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36'
 
-# --- Configuration ------------------------------------------------------------
-$FirefoxAddonId    = 'uBlock0@raymondhill.net'
-$FirefoxMode       = 'signed-fallback'   # signed-fallback | unsigned
-$EnableCloudStorage = $true
-$UseUnpackedPref   = $false
-$InstallExt        = $true
-$SkipRestorePref   = $false
-$AllowRestartPref  = $false
-$ForcePref         = $false
-$AllBrowsersPref   = $false
-$AllowedBrowsers   = @('firefox', 'firefoxdev', 'librewolf', 'waterfox', 'floorp', 'cent', 'chromium', 'thorium', 'edge', 'brave', 'vivaldi', 'opera', 'yandex', 'chrome')
-$UserAgent         = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+$ScriptVersion     = '1.9.7'
+$script:SelfFile   = {}.File
+$script:RunAsFile  = -not [string]::IsNullOrEmpty($script:SelfFile)
+$script:ScriptName = if ($script:RunAsFile) { Split-Path $script:SelfFile -Leaf } else { 'InstalluBlock.ps1' }
+$script:Timer      = [System.Diagnostics.Stopwatch]::StartNew()
+$StageDir         = Join-Path $env:LOCALAPPDATA 'InstalluBlock'
+$Utf8NoBom        = New-Object System.Text.UTF8Encoding($false)
+$HasInsecureRedir = (Get-Command Invoke-WebRequest).Parameters.ContainsKey('AllowInsecureRedirect')
+$IsAdmin          = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
 
-if ($NoInstall) { $InstallExt = $false }
-if ($UseUnpackedPref -and -not $PSBoundParameters.ContainsKey('UseUnpacked')) { $UseUnpacked = $true }
-if ($SkipRestorePref -and -not $PSBoundParameters.ContainsKey('SkipRestore')) { $SkipRestore = $true }
-if ($AllowRestartPref -and -not $PSBoundParameters.ContainsKey('AllowRestart')) { $AllowRestart = $true }
-if ($ForcePref -and -not $PSBoundParameters.ContainsKey('Force')) { $Force = $true }
-if ($AllBrowsersPref -and -not $PSBoundParameters.ContainsKey('AllBrowsers')) { $AllBrowsers = $true }
+$script:IsVsCode    = ($Host.Name -eq 'Visual Studio Code Host') -or ($env:TERM_PROGRAM -eq 'vscode') -or (-not [string]::IsNullOrEmpty($env:VSCODE_PID))
+$script:ShowWarn    = ($VerbosePreference -ne 'SilentlyContinue') -or ($script:IsVsCode -and -not $Quiet)
+$script:BarOpen     = $false
+$script:GhRelease   = $null
+$script:GhApiFailed = $false
+$script:BlindProcs  = New-Object System.Collections.Generic.List[string]
+$script:UnpackedDir = $null
+$script:EdgeCrx     = $null
+$script:EdgeCrxDone = $false
+$script:CdpSeq      = 0
 
-$StageDir  = Join-Path $env:LOCALAPPDATA 'InstalluBlock'
-$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$Stamp     = Get-Date -Format 'yyyyMMdd-HHmmss'
+$PROC_NAMES = @(
+    'turbo','chrome','msedge','brave','vivaldi','opera','browser','thorium','supermium',
+    'chromium','cent','centbrowser','iron','slimjet','catsxp',
+    'firefox','librewolf','waterfox','floorp','zen'
+)
 
-function Write-Info([string]$m) { Write-Verbose $m }
-function Write-Ok([string]$m)   { Write-Host $m -ForegroundColor Green }
-function Write-Warn([string]$m) { Write-Warning $m }
+$INSTALL_ROOTS = @(
+    $env:ProgramFiles, ${env:ProgramFiles(x86)},
+    "$env:LOCALAPPDATA\Programs", "$env:LOCALAPPDATA\Microsoft\WindowsApps",
+    "$env:LOCALAPPDATA\Google\Chrome", "$env:LOCALAPPDATA\Microsoft\Edge",
+    "$env:LOCALAPPDATA\BraveSoftware", "$env:LOCALAPPDATA\Vivaldi",
+    "$env:LOCALAPPDATA\Turbo", "$env:LOCALAPPDATA\CentBrowser",
+    "$env:LOCALAPPDATA\Chromium", "$env:LOCALAPPDATA\Thorium",
+    "$env:LOCALAPPDATA\Supermium", "$env:LOCALAPPDATA\Yandex",
+    "$env:LOCALAPPDATA\Zen Browser"
+) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') + '\' }
 
-function ConvertTo-UboComparableVersion([string]$TagOrVer) {
-    if ([string]::IsNullOrWhiteSpace($TagOrVer)) { return $null }
-    $s = $TagOrVer.Trim().TrimStart('v')
-    if ($s -match '^(\d+\.\d+\.\d+)b(\d+)$') { $s = "$($Matches[1]).$($Matches[2])" }
-    elseif ($s -match '^(\d+\.\d+\.\d+)rc(\d+)$') { $s = "$($Matches[1]).$(100 + [int]$Matches[2])" }
-    elseif ($s -match '^\d+\.\d+\.\d+$') { $s = "$s.0" }
+$BROWSER_DEFS = @(
+    @{ Id='edge';      Reg='^Microsoft Edge(\s+(Beta|Dev|Canary))?$'; Exes=@("$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe","${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") },
+    @{ Id='turbo';     Reg='^Turbo(\s*Browser)?(\s*\(Portable.*\))?$'; Exes=@("$env:LOCALAPPDATA\Turbo\Application\turbo.exe","$env:ProgramFiles\Turbo\Application\turbo.exe") },
+    @{ Id='brave';     Reg='^Brave';                             Exes=@("$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe","$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe") },
+    @{ Id='vivaldi';   Reg='Vivaldi';                            Exes=@("$env:ProgramFiles\Vivaldi\Application\vivaldi.exe","$env:LOCALAPPDATA\Vivaldi\Application\vivaldi.exe") },
+    @{ Id='opera';     Reg='^Opera';                             Exes=@("$env:LOCALAPPDATA\Programs\Opera\opera.exe","$env:LOCALAPPDATA\Programs\Opera GX\opera.exe","$env:ProgramFiles\Opera\opera.exe") },
+    @{ Id='yandex';    Reg='Yandex';                             Exes=@("$env:LOCALAPPDATA\Yandex\YandexBrowser\Application\browser.exe") },
+    @{ Id='cent';      Reg='Cent\s*Browser';                     Exes=@("$env:LOCALAPPDATA\CentBrowser\Application\chrome.exe","$env:ProgramFiles\CentBrowser\Application\chrome.exe","${env:ProgramFiles(x86)}\CentBrowser\Application\chrome.exe") },
+    @{ Id='chromium';  Reg='(Chromium|Ungoogled)';               Exes=@("$env:ProgramFiles\Chromium\Application\chrome.exe","$env:LOCALAPPDATA\Chromium\Application\chrome.exe") },
+    @{ Id='thorium';   Reg='(Thorium|Supermium)';                Exes=@("$env:LOCALAPPDATA\Thorium\Application\thorium.exe","$env:ProgramFiles\Thorium\Application\thorium.exe","$env:ProgramFiles\Supermium\chrome.exe","$env:LOCALAPPDATA\Supermium\Application\chrome.exe") },
+    @{ Id='chrome';    Reg='^Google Chrome$';                    Exes=@("$env:ProgramFiles\Google\Chrome\Application\chrome.exe","${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") },
+    @{ Id='firefox';   Reg='^(Mozilla )?Firefox';                Exes=@("$env:ProgramFiles\Mozilla Firefox\firefox.exe","${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe","$env:ProgramFiles\Firefox Developer Edition\firefox.exe","$env:ProgramFiles\Firefox Nightly\firefox.exe") },
+    @{ Id='librewolf'; Reg='LibreWolf';                          Exes=@("$env:ProgramFiles\LibreWolf\librewolf.exe") },
+    @{ Id='waterfox';  Reg='Waterfox';                           Exes=@("$env:ProgramFiles\Waterfox\waterfox.exe") },
+    @{ Id='floorp';    Reg='Floorp';                             Exes=@("$env:ProgramFiles\Ablaze Floorp\floorp.exe") },
+    @{ Id='zen';       Reg='Zen Browser';                        Exes=@("$env:ProgramFiles\Zen Browser\zen.exe","$env:LOCALAPPDATA\Zen Browser\zen.exe") }
+)
+
+# ---------------- output helpers ----------------
+function Close-Bar {
+    if ($script:BarOpen) { Write-Host ''; $script:BarOpen = $false }
+}
+
+function Write-Step([string]$Msg, [int]$Pct) {
+    $p = [math]::Max(0, [math]::Min(100, $Pct))
+    $bar = ('#' * [int][math]::Round($p / 5)).PadRight(20, '.')
+    if ($Quiet) {
+        Write-Host ("`r[{0}] {1,3}%  " -f $bar, $p) -NoNewline
+        $script:BarOpen = $true
+        if ($p -ge 100) { Write-Host $Msg; $script:BarOpen = $false }
+    } else {
+        Write-Host ("[{0}] {1,3}%  {2}" -f $bar, $p, $Msg)
+    }
+}
+
+function Write-Tag([string]$Tag, [string]$Msg, [string]$Color = 'Yellow') {
+    Close-Bar
+    Write-Host ("{0,-5} {1}" -f $Tag, $Msg) -ForegroundColor $Color
+}
+
+function Write-Warn([string]$Msg) {
+    # Warnings print only in verbose mode (-Verbose) or during a VS Code run (unless -Quiet).
+    if ($script:ShowWarn) { Write-Tag 'WARN' $Msg 'Yellow' }
+}
+
+function Finish([int]$Code) {
+    # Closing line on every exit path: script name, version, and monotonic elapsed time (exit code is not printed).
+    Close-Bar
+    $sec = [math]::Round($script:Timer.Elapsed.TotalSeconds, 1)
+    $color = if ($Code -eq 0) { 'Green' } elseif ($Code -eq 1) { 'Yellow' } else { 'Red' }
+    Write-Host ("{0} {1} - {2:0.0}s" -f $script:ScriptName, $ScriptVersion, $sec) -ForegroundColor $color
+    $global:LASTEXITCODE = $Code
+    # Exit only when loaded from a .ps1 file (returns cleanly to Optimize.ps1 on "& $run_script");
+    # under irm | iex or ScriptBlock::Create, top-level callers execute "return" so the host stays open.
+    if ($script:RunAsFile) { exit $Code }
+}
+
+# ---------------- version and network helpers ----------------
+function ConvertTo-UboVersion([string]$Raw) {
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
+    $s = $Raw.Trim().TrimStart('v')
+    if ($s -match '^(\d+\.\d+\.\d+)b(\d+)$')       { $s = "$($Matches[1]).$($Matches[2])" }
+    elseif ($s -match '^(\d+\.\d+\.\d+)rc(\d+)$')  { $s = "$($Matches[1]).$(100 + [int]$Matches[2])" }
+    elseif ($s -match '^(\d+\.\d+\.\d+)(?:\.0)?$') { $s = "$($Matches[1]).9999" }
     try { return [version]$s } catch { return $null }
 }
 
-function Get-RemoteText([string]$Url) {
-    $r = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 30 -Headers @{ 'User-Agent' = $UserAgent; 'Accept-Language' = 'ru,en;q=0.8' }
-    return [string]$r.Content
+function Get-ManifestVersion($Manifest) {
+    # Edge Add-ons stores a date-coded "version" (e.g. 2026.1127.77.4)
+    # and the real uBO release in "version_name" (e.g. 1.77.4).
+    $vn = [string]$Manifest.version_name
+    if ($vn -match '^\s*v?(\d+\.\d+\.\d+(?:(?:b|rc)\d+|\.\d+)?)') { return $Matches[1] }
+    return ([string]$Manifest.version).Trim()
 }
 
-function Save-PackageFile([string]$Url, [string]$OutFile, [string]$Label) {
-    if ($DryRun) { Write-Info "[DryRun] Would download $Label from $Url -> $OutFile"; return $true }
+function Get-RemoteText([string]$Url, [int]$Timeout = 20) {
+    $p = @{ Uri = $Url; TimeoutSec = $Timeout; Headers = @{ 'User-Agent' = $UA; 'Accept-Language' = 'ru,en;q=0.8' } }
+    if ($PSVersionTable.PSVersion.Major -lt 6) { $p.UseBasicParsing = $true }
+    return [string](Invoke-WebRequest @p).Content
+}
+
+function Test-CrxFile([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    if ((Get-Item -LiteralPath $Path).Length -lt 102400) { return $false }
+    $buf = New-Object byte[] 4
+    $fs = [IO.File]::OpenRead($Path)
+    try { $n = $fs.Read($buf, 0, 4) } finally { $fs.Dispose() }
+    return ($n -eq 4 -and [Text.Encoding]::ASCII.GetString($buf, 0, 4) -eq 'Cr24')
+}
+
+function Save-Package([string]$Url, [string]$OutFile, [switch]$ExpectCrx, [int]$Timeout = 30) {
+    if (-not (Test-Path -LiteralPath $StageDir)) { New-Item -ItemType Directory -Path $StageDir -Force | Out-Null }
     $tmp = "$OutFile.part"
+    $p = @{ Uri = $Url; OutFile = $tmp; TimeoutSec = $Timeout; Headers = @{ 'User-Agent' = $UA } }
+    if ($PSVersionTable.PSVersion.Major -lt 6) { $p.UseBasicParsing = $true }
+    if ($HasInsecureRedir) { $p.AllowInsecureRedirect = $true }
     try {
-        Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing -Headers @{ 'User-Agent' = $UserAgent }
+        Invoke-WebRequest @p | Out-Null
+        if (-not (Test-Path -LiteralPath $tmp) -or (Get-Item -LiteralPath $tmp).Length -lt 102400) {
+            throw 'response too small'
+        }
+        if ($ExpectCrx -and -not (Test-CrxFile $tmp)) {
+            throw 'invalid CRX header (expected Cr24)'
+        }
+        Move-Item -LiteralPath $tmp -Destination $OutFile -Force
+        return $OutFile
     } catch {
-        if (Test-Path $tmp) { Remove-Item $tmp -Force }
-        Write-Warn "Download failed for $Label ($($_.Exception.Message))"
-        return $false
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        throw
     }
-    $size = (Get-Item $tmp).Length
-    if ($size -lt 102400) {
-        Remove-Item $tmp -Force
-        Write-Warn "$Label response too small ($size bytes); skipping."
-        return $false
-    }
-    Move-Item -Path $tmp -Destination $OutFile -Force
-    Write-Verbose "Downloaded $Label ($([math]::Round($size / 1MB, 2)) MB)"
-    return $true
 }
 
-# --- Browser discovery helpers ------------------------------------------------
-$BrowserDefs = @(
-    @{ Id='firefox';    Name='Mozilla Firefox';      Engine='Gecko';    RegName='^Mozilla Firefox( ESR)?$';            Exes=@("$env:ProgramFiles\Mozilla Firefox\firefox.exe", "${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe") },
-    @{ Id='firefoxdev'; Name='Firefox Dev/Nightly';  Engine='Gecko';    RegName='Firefox (Developer Edition|Nightly)';   Exes=@("$env:ProgramFiles\Firefox Developer Edition\firefox.exe", "$env:ProgramFiles\Firefox Nightly\firefox.exe") },
-    @{ Id='librewolf';  Name='LibreWolf';            Engine='Gecko';    RegName='LibreWolf';                             Exes=@("$env:ProgramFiles\LibreWolf\librewolf.exe") },
-    @{ Id='waterfox';   Name='Waterfox';             Engine='Gecko';    RegName='Waterfox';                              Exes=@("$env:ProgramFiles\Waterfox\waterfox.exe") },
-    @{ Id='floorp';     Name='Floorp / Zen';         Engine='Gecko';    RegName='(Floorp|Zen Browser)';                  Exes=@("$env:ProgramFiles\Ablaze Floorp\floorp.exe", "$env:ProgramFiles\Zen Browser\zen.exe", "$env:LOCALAPPDATA\Zen Browser\zen.exe") },
-    @{ Id='cent';       Name='Cent Browser';         Engine='Chromium'; RegName='Cent\s*Browser';                       Exes=@("$env:LOCALAPPDATA\CentBrowser\Application\chrome.exe", "$env:ProgramFiles\CentBrowser\Application\chrome.exe", "${env:ProgramFiles(x86)}\CentBrowser\Application\chrome.exe") },
-    @{ Id='chromium';   Name='Chromium / Ungoogled'; Engine='Chromium'; RegName='(Chromium|Ungoogled)';                  Exes=@("$env:ProgramFiles\Chromium\Application\chrome.exe", "$env:LOCALAPPDATA\Chromium\Application\chrome.exe") },
-    @{ Id='thorium';    Name='Thorium / Supermium';  Engine='Chromium'; RegName='(Thorium|Supermium)';                   Exes=@("$env:LOCALAPPDATA\Thorium\Application\thorium.exe", "$env:ProgramFiles\Thorium\Application\thorium.exe", "$env:ProgramFiles\Supermium\chrome.exe", "$env:LOCALAPPDATA\Supermium\Application\chrome.exe") },
-    @{ Id='edge';       Name='Microsoft Edge';       Engine='Chromium'; RegName='^Microsoft Edge';                       Exes=@("$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe", "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") },
-    @{ Id='brave';      Name='Brave';                Engine='Chromium'; RegName='^Brave';                                Exes=@("$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe", "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe") },
-    @{ Id='vivaldi';    Name='Vivaldi';              Engine='Chromium'; RegName='Vivaldi';                               Exes=@("$env:ProgramFiles\Vivaldi\Application\vivaldi.exe", "$env:LOCALAPPDATA\Vivaldi\Application\vivaldi.exe") },
-    @{ Id='opera';      Name='Opera';                Engine='Chromium'; RegName='^Opera';                                Exes=@("$env:LOCALAPPDATA\Programs\Opera\opera.exe", "$env:LOCALAPPDATA\Programs\Opera GX\opera.exe", "$env:ProgramFiles\Opera\opera.exe") },
-    @{ Id='yandex';     Name='Yandex Browser';       Engine='Chromium'; RegName='Yandex';                                Exes=@("$env:LOCALAPPDATA\Yandex\YandexBrowser\Application\browser.exe") },
-    @{ Id='chrome';     Name='Google Chrome';        Engine='Chromium'; RegName='^Google Chrome$';                       Exes=@("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") }
-)
+function Invoke-GitHubApi([string]$Uri, [int]$Timeout = 10) {
+    # Match InstallWinget.ps1: use PowerShell's default User-Agent and Accept headers
+    # (custom User-Agent/Accept headers triggered HttpClient timeouts on some networks).
+    # Only attach Authorization when GITHUB_TOKEN is explicitly provided.
+    $p = @{ Uri = $Uri; TimeoutSec = $Timeout }
+    if ($env:GITHUB_TOKEN) { $p.Headers = @{ Authorization = "Bearer $($env:GITHUB_TOKEN)" } }
+    if ($PSVersionTable.PSVersion.Major -lt 6) { $p.UseBasicParsing = $true }
+    return (Invoke-RestMethod @p)
+}
 
-function Extract-ExeFromCommand([string]$Raw) {
+function Get-GitHubRelease([string]$Tag) {
+    if ($script:GhRelease -and (-not $Tag -or ($script:GhRelease.tag_name -replace '^v','') -eq $Tag)) {
+        return $script:GhRelease
+    }
+    if ($script:GhApiFailed) { return $null }
+    $uri = if ($Tag) { "$GH_API_BASE/tags/$Tag" } else { "$GH_API_BASE/latest" }
+    try {
+        $script:GhRelease = Invoke-GitHubApi $uri 10
+        return $script:GhRelease
+    } catch {
+        $script:GhApiFailed = $true
+        if (-not $Tag) {
+            # Fallback when GitHub API is unavailable: read /releases/latest redirect tag
+            try {
+                $p = @{ Uri = "$GH_RELEASES/latest"; MaximumRedirection = 5; TimeoutSec = 8 }
+                if ($PSVersionTable.PSVersion.Major -lt 6) { $p.UseBasicParsing = $true }
+                $r = Invoke-WebRequest @p
+                $final = ''
+                try { $final = [string]$r.BaseResponse.ResponseUri.AbsoluteUri } catch { }
+                if (-not $final) { try { $final = [string]$r.BaseResponse.RequestMessage.RequestUri.AbsoluteUri } catch { } }
+                if ($final -match '/releases/tag/([^/?#]+)') {
+                    $script:GhRelease = [pscustomobject]@{ tag_name = [Uri]::UnescapeDataString($Matches[1]); assets = @() }
+                    return $script:GhRelease
+                }
+            } catch { }
+        }
+        return $null
+    }
+}
+
+function Test-ReleaseTag([string]$Tag) {
+    # A real uBO tag: 1.77.4, 1.77.5rc2, 1.77.5b9 (optional leading v). Anything else
+    # (for example the "?xml" declaration from a malformed feed) is rejected.
+    if ([string]::IsNullOrWhiteSpace($Tag)) { return $false }
+    return ($Tag.Trim().TrimStart('v') -match '^\d+\.\d+\.\d+(?:(?:rc|b)\d+)?$')
+}
+
+function Get-MostRecentRelease {
+    # Match InstallWinget.ps1 commit 47829b19: parse strictly 1 newest published release.
+    #   default -> GET /releases?per_page=1  (newest published, stable or prerelease)
+    #   -Stable -> GET /releases/latest      (newest stable release only)
+    $wantStable = [bool]$Stable -and (-not $Prerelease)
+    # Braces required: '?' is a valid variable-name char in PowerShell strings, so unbraced "$GH_API_BASE?per_page" yields $null.
+    $uri = if ($wantStable) { "$GH_API_BASE/latest" } else { "${GH_API_BASE}?per_page=1" }
+    try {
+        $rel = Invoke-GitHubApi $uri 10
+        $one = if ($wantStable) { $rel } else { @($rel)[0] }
+        if ($one -and (Test-ReleaseTag ([string]$one.tag_name))) { return $one }
+        Write-Warn 'GitHub API returned no valid release tag'
+        return $null
+    } catch {
+        $script:GhApiFailed = $true
+        $apiErr = $_.Exception.Message
+        if ($wantStable) {
+            try {
+                $p = @{ Uri = "$GH_RELEASES/latest"; MaximumRedirection = 5; TimeoutSec = 8 }
+                if ($PSVersionTable.PSVersion.Major -lt 6) { $p.UseBasicParsing = $true }
+                $r = Invoke-WebRequest @p
+                $final = ''
+                try { $final = [string]$r.BaseResponse.ResponseUri.AbsoluteUri } catch { }
+                if (-not $final) { try { $final = [string]$r.BaseResponse.RequestMessage.RequestUri.AbsoluteUri } catch { } }
+                if ($final -match '/releases/tag/([^/?#]+)') {
+                    $tag = [Uri]::UnescapeDataString($Matches[1])
+                    if (Test-ReleaseTag $tag) {
+                        Write-Warn ("GitHub API unavailable ({0}) - using /releases/latest redirect: {1}" -f $apiErr, $tag)
+                        return [pscustomobject]@{ tag_name = $tag; assets = @(); prerelease = $false }
+                    }
+                }
+            } catch { }
+        } else {
+            # Rate-limited or offline API: the releases Atom feed needs no auth and is newest-first.
+            # Parse only its first entry; take the tag from the /releases/tag/ link.
+            try {
+                $p = @{ Uri = "$GH_RELEASES.atom"; TimeoutSec = 8 }
+                if ($PSVersionTable.PSVersion.Major -lt 6) { $p.UseBasicParsing = $true }
+                $raw = [string](Invoke-WebRequest @p).Content
+                $xml = [xml]$raw
+                $entry = @($xml.feed.entry)[0]
+                $href = ''
+                if ($entry) { $href = [string](@($entry.link) | Where-Object { $_.href -match '/releases/tag/' } | Select-Object -First 1).href }
+                $tag = ''
+                if ($href -match '/releases/tag/([^/?#]+)$') { $tag = [Uri]::UnescapeDataString($Matches[1]) }
+                if (Test-ReleaseTag $tag) {
+                    Write-Warn ("GitHub API unavailable ({0}) - using releases Atom feed: {1}" -f $apiErr, $tag)
+                    return [pscustomobject]@{ tag_name = $tag; assets = @(); prerelease = [bool]($tag -match '(?i)(rc|b)\d+$') }
+                }
+            } catch { }
+        }
+        Write-Warn ("GitHub releases unavailable: {0}" -f $apiErr)
+        return $null
+    }
+}
+
+function Resolve-TargetVersion {
+    if ($Version) {
+        if (-not (Test-ReleaseTag $Version)) { throw ("invalid -Version '{0}' (expected e.g. 1.77.4 or 1.77.5rc2)" -f $Version) }
+        return [pscustomobject]@{ Version = $Version.Trim().TrimStart('v'); Source = 'pinned'; Pre = [bool]($Version -match '(?i)(rc|b)\d+$') }
+    }
+    # 1) Most recent release on GitHub (InstallWinget.ps1 selection): $releases[0].
+    if (-not $NoFallback) {
+        $rel = Get-MostRecentRelease
+        if ($rel -and (Test-ReleaseTag ([string]$rel.tag_name))) {
+            $script:Release   = $rel
+            $script:GhRelease = $rel
+            return [pscustomobject]@{
+                Version = ([string]$rel.tag_name) -replace '^v',''
+                Source  = $(if ($rel.prerelease) { 'github-rc' } else { 'github' })
+                Pre     = [bool]$rel.prerelease
+            }
+        }
+    }
+    # 2) Fallback: Edge Add-ons - the listing whose builds self-update from the Edge CDN.
+    try {
+        $ed = Invoke-RestMethod -Uri $EDGE_API -Headers @{ 'User-Agent' = $UA; 'Accept' = 'application/json' } -TimeoutSec 12
+        $ev = ([string]$ed.version).Trim().TrimStart('v')
+        if ($ev -match '^\d+\.\d+\.\d+') {
+            Write-Warn 'GitHub releases unreachable - using Edge Add-ons version'
+            return [pscustomobject]@{ Version = $ev; Source = 'edge'; Pre = $false }
+        }
+    } catch { }
+    return $null
+}
+
+function Get-UpdateChannel($Ubo) {
+    # A store-installed build carries update_url in its manifest, and the browser then
+    # pulls newer versions from that CDN on its own (Edge Add-ons builds since 1.75).
+    if (-not $Ubo -or -not $Ubo.ExtDir) { return 'unknown' }
+    $mf = Join-Path $Ubo.ExtDir 'manifest.json'
+    if (-not (Test-Path -LiteralPath $mf -PathType Leaf)) { return 'unknown' }
+    try {
+        $m = Get-Content -LiteralPath $mf -Raw -Encoding UTF8 | ConvertFrom-Json
+        $u = [string]$m.update_url
+        if (-not $u) { return 'local' }
+        # Since 1.75.0 the signed GitHub-release CRX injects this update_url at publish time,
+        # so off-store installs also self-update (omaha XML served by the jsDelivr CDN).
+        if ($u -match 'cdn\.jsdelivr\.net/gh/gorhill/uBlock|raw\.githubusercontent\.com/gorhill/uBlock') { return 'github-cdn' }
+        if ($u -match 'edge\.microsoft\.com') { return 'edge-cdn' }
+        if ($u -match 'clients2\.google\.com|update\.googleapis\.com') { return 'cws-cdn' }
+        if ($u -match 'addons\.mozilla\.org|clients2\.firefox\.com') { return 'amo-cdn' }
+        return 'custom-cdn'
+    } catch { return 'unknown' }
+}
+
+function Get-GitHubAsset([string]$Suffix, [string]$Ver, [switch]$ExpectCrx) {
+    if ($NoFallback) { throw 'GitHub releases disabled by -NoFallback' }
+    $name = "uBlock0_$Ver$Suffix"
+    $out  = Join-Path $StageDir $name
+    if ($ExpectCrx -and (Test-CrxFile $out)) { return $out }
+    if (-not $ExpectCrx -and (Test-Path -LiteralPath $out -PathType Leaf) -and (Get-Item -LiteralPath $out).Length -ge 102400) { return $out }
+    $url = "$GH_RELEASES/download/$Ver/$name"              # gorhill/uBlock tags have no leading "v"
+    $rel = Get-GitHubRelease $Ver
+    if ($rel -and $rel.assets -and @($rel.assets).Count -gt 0) {
+        # Exact asset name first (InstallWinget.ps1 rule), then a suffix match.
+        $hit = @($rel.assets | Where-Object { $_.name -eq $name } | Select-Object -First 1)
+        if ($hit.Count -eq 0) {
+            $hit = @($rel.assets | Where-Object { $_.name -like "*$Suffix" } | Select-Object -First 1)
+        }
+        if ($hit.Count -eq 0) { throw "could not find asset $name in release $Ver" }
+        $url = [string]$hit[0].browser_download_url
+        $out = Join-Path $StageDir ([string]$hit[0].name)
+    }
+    return (Save-Package -Url $url -OutFile $out -ExpectCrx:$ExpectCrx)
+}
+
+function Get-EdgeCrx([string]$Ver) {
+    if ($script:EdgeCrxDone) { return $script:EdgeCrx }
+    $script:EdgeCrxDone = $true
+    $out = Join-Path $StageDir "uBlock0_$Ver.edge.crx"
+    if (Test-CrxFile $out) { $script:EdgeCrx = $out; return $out }
+    $urls = @($EDGE_CRX_URL, ((@($EDGE_CRX_URL, 'prodversion=142.0.0.0')) -join '&'))
+    foreach ($u in $urls) {
+        try {
+            $script:EdgeCrx = Save-Package -Url $u -OutFile $out -ExpectCrx -Timeout 20
+            return $script:EdgeCrx
+        } catch { }
+    }
+    return $null
+}
+
+function Get-CrxChannels([string]$Source) {
+    # Ordered channel NAMES for Chromium-family browsers. Downloads are lazy: each channel's
+    # CRX is fetched only when its turn comes, so a first-try success never pays for fallbacks.
+    #   github  = signed .chromium.crx from the release (self-updates: its manifest carries
+    #             update_url -> https://cdn.jsdelivr.net/gh/gorhill/uBlock@master/dist/chromium/update.xml)
+    #   edge    = Microsoft Edge Add-ons CRX (self-updates from the Edge CDN update_url)
+    switch ($Channel) {
+        'Edge'   { return @('edge') }
+        'GitHub' { return @('github') }
+        default  { if ($Source -eq 'edge') { return @('edge') } else { return @('github','edge') } }
+    }
+}
+
+function Get-CrxFromChannel([string]$Ch, [string]$Ver) {
+    if ($Ch -eq 'github') {
+        $p = Get-GitHubAsset '.chromium.crx' $Ver -ExpectCrx
+        return [pscustomobject]@{ Path = $p; Channel = 'github' }
+    }
+    $p = Get-EdgeCrx $Ver
+    if (-not $p) { return $null }
+    return [pscustomobject]@{ Path = $p; Channel = 'edge-cdn' }
+}
+
+function Get-UnpackedBuild([string]$Ver) {
+    if ($script:UnpackedDir) { return $script:UnpackedDir }
+    $zip = Get-GitHubAsset '.chromium.zip' $Ver
+    $tmp = Join-Path $StageDir 'unpacked-chromium'
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+    Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
+    # uBlock0_*.chromium.zip wraps files inside a uBlock0.chromium\ subfolder
+    $mf = Get-ChildItem -LiteralPath $tmp -Filter 'manifest.json' -File -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+    $script:UnpackedDir = if ($mf) { $mf.DirectoryName } else { $tmp }
+    return $script:UnpackedDir
+}
+
+function Get-JsonSha256([string]$Text) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash($Utf8NoBom.GetBytes($Text))) -replace '-','').ToLowerInvariant()
+    } finally { $sha.Dispose() }
+}
+
+function Get-RuAdlistSettings([bool]$EnableCloud) {
+    $cfg = $null; $src = 'wiki'
+    try {
+        $html = Get-RemoteText $WikiUrl 20
+        $m = [regex]::Match($html, 'https://github\.com/user-attachments/files/\d+/uBO(?:_|%5F)Recommend(?:_|%5F)Settings[^"''\s\x3c\x3e)]*\.(?:txt|json)')
+        if ($m.Success) {
+            $cfgUrl = [Uri]::UnescapeDataString($m.Value)
+            $parsed = (Get-RemoteText $cfgUrl 20).Trim() | ConvertFrom-Json
+            if ($null -ne $parsed.userSettings -or $null -ne $parsed.selectedFilterLists) { $cfg = $parsed }
+        }
+    } catch { }
+    if (-not $cfg) {
+        $src = 'built-in 2026.2 fallback'
+        $bit = 'https://raw.githubusercontent.com/dimisa-RUAdList/bitblock-mirror/refs/heads/main/bitblock.txt'
+        $cfg = [pscustomobject]@{
+            timeStamp = [int64]1767441110582
+            version   = '1.70.0'
+            userSettings = [pscustomobject]@{
+                advancedUserEnabled = $true; alwaysDetachLogger = $false
+                externalLists = $bit; importedLists = @($bit)
+                popupPanelSections = 31; showIconBadge = $false; userFiltersTrusted = $true
+            }
+            selectedFilterLists = @(
+                'user-filters','ublock-filters','ublock-badware','ublock-privacy',
+                'ublock-quick-fixes','ublock-unbreak','easylist','easyprivacy',
+                'fanboy-cookiemonster','ublock-cookies-easylist','ublock-annoyances',
+                'RUS-0','RUS-1',$bit
+            )
+            hiddenSettings = [pscustomobject]@{
+                filterAuthorMode = $true
+                userResourcesLocation = 'https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js'
+            }
+            whitelist = @('about-scheme','chrome-extension-scheme','chrome-scheme','edge-scheme','moz-extension-scheme','opera-scheme','vivaldi-scheme','wyciwyg-scheme')
+            dynamicFilteringString = "behind-the-scene * * noop`nbehind-the-scene * inline-script noop`nbehind-the-scene * 1p-script noop`nbehind-the-scene * 3p-script noop`nbehind-the-scene * 3p-frame noop`nbehind-the-scene * image noop`nbehind-the-scene * 3p noop"
+            urlFilteringString = ''
+            hostnameSwitchesString = 'no-large-media: behind-the-scene false'
+            userFilters = ''
+        }
+    }
+    if (-not $cfg.PSObject.Properties['timeStamp'] -or $null -eq $cfg.timeStamp) {
+        $cfg | Add-Member -NotePropertyName timeStamp -NotePropertyValue ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) -Force
+    }
+    if ($null -eq $cfg.userSettings) {
+        $cfg | Add-Member -NotePropertyName userSettings -NotePropertyValue ([pscustomobject]@{}) -Force
+    }
+    $cfg.userSettings | Add-Member -NotePropertyName cloudStorageEnabled -NotePropertyValue $EnableCloud -Force
+    $pretty  = $cfg | ConvertTo-Json -Depth 40
+    $compact = $cfg | ConvertTo-Json -Depth 40 -Compress
+    return [pscustomobject]@{
+        Source  = $src
+        Pretty  = $pretty
+        Compact = $compact
+        Sha256  = (Get-JsonSha256 $compact)
+    }
+}
+
+# ---------------- command-line and process discovery ----------------
+function Get-CmdSwitch([string]$Cmd, [string]$Name) {
+    if (-not $Cmd) { return $null }
+    $n = [regex]::Escape($Name)
+    if ($Cmd -match ('"--' + $n + '=([^"]+)"'))           { return $Matches[1].Trim() }
+    if ($Cmd -match ('(?:^|\s)--' + $n + '="([^"]+)"'))   { return $Matches[1].Trim() }
+    if ($Cmd -match ('(?:^|\s)--' + $n + '=(\S+)'))       { return $Matches[1].Trim('"') }
+    if ($Cmd -match ('(?:^|\s)--' + $n + '\s+"([^"]+)"')) { return $Matches[1].Trim() }
+    return $null
+}
+
+function Get-GeckoProfileArg([string]$Cmd) {
+    if (-not $Cmd) { return $null }
+    if ($Cmd -match '(?:^|\s)--?profile(?:=|\s+)"([^"]+)"') { return $Matches[1].Trim() }
+    if ($Cmd -match '(?:^|\s)--?profile(?:=|\s+)(\S+)')     { return $Matches[1].Trim('"') }
+    return $null
+}
+
+function Resolve-MaybeRelative([string]$Raw, [string]$BaseDir) {
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
+    $s = $Raw.Trim().Trim('"')
+    if ($s.Length -gt 3) { $s = $s.TrimEnd('\') }
+    try {
+        if (-not [IO.Path]::IsPathRooted($s)) { $s = Join-Path $BaseDir $s }
+        return [IO.Path]::GetFullPath($s)
+    } catch { return $null }
+}
+
+function Get-ExeFromCommand([string]$Raw) {
     if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
     $s = $Raw.Trim()
-    if ($s -match '^"([^"]+\.exe)"') { return $Matches[1] }
+    if ($s -match '^"([^"]+\.exe)"')          { return $Matches[1] }
     if ($s -match '^([^,"]+?\.exe)(?:\s|,|$)') { return $Matches[1].Trim() }
     return $null
 }
 
-function Get-RunningBrowserProcesses {
+function Get-RunningBrowserMap {
+    # Single CIM query, grouped by executable path so 20+ Chromium child PIDs become 1 target.
+    # Inspects BOTH the main process and --type=crashpad-handler children for the real User Data dir.
     $map = @{}
-    $names = @('chrome','msedge','brave','vivaldi','opera','browser','thorium','supermium','iron','slimjet','catsxp','chromium','cent','centbrowser','centbrowserupdater','firefox','librewolf','waterfox','floorp','zen','mullvadbrowser','mercury')
     $cimOk = $false
     try {
-        $procs = Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.ExecutablePath }
+        $rows = Get-CimInstance Win32_Process -Property ProcessId,Name,ExecutablePath,CommandLine -ErrorAction Stop
         $cimOk = $true
-        foreach ($p in $procs) {
-            $base = [System.IO.Path]::GetFileNameWithoutExtension($p.Name).ToLowerInvariant()
-            if ($names -notcontains $base) { continue }
-            $exe = $p.ExecutablePath
-            if ($base -eq 'centbrowserupdater') {
-                $sib = Join-Path (Split-Path -Parent $exe) 'chrome.exe'
-                if (Test-Path $sib) { $exe = $sib } else { continue }
+        foreach ($r in $rows) {
+            $base = [IO.Path]::GetFileNameWithoutExtension([string]$r.Name).ToLowerInvariant()
+            if ($PROC_NAMES -notcontains $base) { continue }
+            $exe = [string]$r.ExecutablePath
+            if (-not $exe) {
+                if (-not $script:BlindProcs.Contains($base)) { $script:BlindProcs.Add($base) }
+                continue
             }
             $key = $exe.ToLowerInvariant()
-            if (-not $map.ContainsKey($key)) { $map[$key] = @{ Exe = $exe; Cmd = [string]$p.CommandLine } }
-            elseif ($p.CommandLine -and $p.CommandLine -notmatch '--type=') { $map[$key].Cmd = [string]$p.CommandLine }
+            $dir = Split-Path $exe -Parent
+            if (-not $map.ContainsKey($key)) {
+                $map[$key] = @{
+                    Exe = $exe; Count = 0; MainCmd = ''; ExplicitUserData = $null
+                    LiveUserData = $null; LiveSource = $null; ProfileDir = $null; GeckoProfile = $null
+                }
+            }
+            $e = $map[$key]
+            $e.Count++
+            $cmd = [string]$r.CommandLine
+            if (-not $cmd) { continue }
+            $isChild = ($cmd -match '(?:^|\s)"?--type=') -or ($cmd -match '(?:^|\s)-contentproc(?:\s|$)')
+            if (-not $isChild) {
+                if (-not $e.MainCmd -or $cmd -match '--user-data-dir') { $e.MainCmd = $cmd }
+                $ud = Resolve-MaybeRelative (Get-CmdSwitch $cmd 'user-data-dir') $dir
+                if ($ud) { $e.ExplicitUserData = $ud; $e.LiveUserData = $ud; $e.LiveSource = 'cmdline' }
+                $pd = Get-CmdSwitch $cmd 'profile-directory'
+                if ($pd) { $e.ProfileDir = $pd }
+                $gp = Resolve-MaybeRelative (Get-GeckoProfileArg $cmd) $dir
+                if ($gp) { $e.GeckoProfile = $gp }
+            } elseif (-not $e.LiveUserData) {
+                $src = if ($cmd -match 'crashpad-handler') { 'crashpad' } else { 'child-cmd' }
+                $ud = Resolve-MaybeRelative (Get-CmdSwitch $cmd 'user-data-dir') $dir
+                if (-not $ud) { $ud = Resolve-MaybeRelative (Get-CmdSwitch $cmd 'metrics-dir') $dir }
+                if (-not $ud) {
+                    $db = Resolve-MaybeRelative (Get-CmdSwitch $cmd 'database') $dir
+                    if ($db -and (Split-Path $db -Leaf) -ieq 'Crashpad') { $ud = Split-Path $db -Parent }
+                }
+                if ($ud) { $e.LiveUserData = $ud; $e.LiveSource = $src }
+            }
         }
     } catch { }
     if (-not $cimOk) {
         foreach ($p in (Get-Process -ErrorAction SilentlyContinue)) {
             $base = $p.ProcessName.ToLowerInvariant()
-            if ($names -notcontains $base) { continue }
+            if ($PROC_NAMES -notcontains $base) { continue }
             $exe = $null
             try { $exe = $p.Path } catch { }
-            if (-not $exe) { try { $exe = $p.MainModule.FileName } catch { } }
-            if (-not $exe) { continue }
-            if ($base -eq 'centbrowserupdater') {
-                $sib = Join-Path (Split-Path -Parent $exe) 'chrome.exe'
-                if (Test-Path $sib) { $exe = $sib } else { continue }
+            if (-not $exe) {
+                if (-not $script:BlindProcs.Contains($base)) { $script:BlindProcs.Add($base) }
+                continue
             }
             $key = $exe.ToLowerInvariant()
-            if (-not $map.ContainsKey($key)) { $map[$key] = @{ Exe = $exe; Cmd = '' } }
+            if (-not $map.ContainsKey($key)) {
+                $map[$key] = @{
+                    Exe = $exe; Count = 0; MainCmd = ''; ExplicitUserData = $null
+                    LiveUserData = $null; LiveSource = $null; ProfileDir = $null; GeckoProfile = $null
+                }
+            }
+            $map[$key].Count++
         }
     }
     return $map
@@ -175,131 +610,286 @@ function Get-RunningBrowserProcesses {
 
 function Resolve-BrowserIdentity([string]$ExePath) {
     if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $null }
-    $dir = Split-Path -Parent $ExePath
-    $file = [System.IO.Path]::GetFileName($ExePath).ToLowerInvariant()
-    $vi = $null
-    try { $vi = (Get-Item -LiteralPath $ExePath).VersionInfo } catch { }
+    $dir    = Split-Path $ExePath -Parent
+    $parent = Split-Path $dir -Parent
+    $file   = [IO.Path]::GetFileName($ExePath).ToLowerInvariant()
+    $base   = [IO.Path]::GetFileNameWithoutExtension($file)
+    if ($PROC_NAMES -notcontains $base) { return $null }   # ignore setup/updater/webview2/helper exes
+    $vi = $null; try { $vi = (Get-Item -LiteralPath $ExePath).VersionInfo } catch { }
     $prod = if ($vi -and $vi.ProductName) { [string]$vi.ProductName } else { '' }
     $comp = if ($vi -and $vi.CompanyName) { [string]$vi.CompanyName } else { '' }
     $desc = if ($vi -and $vi.FileDescription) { [string]$vi.FileDescription } else { '' }
     $ver  = if ($vi -and $vi.ProductVersion) { [string]$vi.ProductVersion } elseif ($vi -and $vi.FileVersion) { [string]$vi.FileVersion } else { 'unknown' }
+    $maj  = if ($ver -match '^(\d+)\.') { [int]$Matches[1] } else { 0 }
     $meta = "$prod | $comp | $desc"
-    $isPortable = (Test-Path (Join-Path $dir 'User Data')) -or (Test-Path (Join-Path $dir 'cb_config.ini')) -or (Test-Path (Join-Path $dir 'Data\profile')) -or ($ExePath -match '(?i)portable')
-    $mode = if ($isPortable) { 'Portable' } else { 'Installed' }
 
-    $hasCentMarker = (Test-Path (Join-Path $dir 'centbrowserupdater.exe')) -or (Test-Path (Join-Path $dir 'cb_config.ini')) -or (Test-Path (Join-Path $dir 'cb_version.txt')) -or ((Test-Path (Join-Path $dir 'safemode.bat')) -and $file -eq 'chrome.exe')
-    if ($hasCentMarker -or $ExePath -match '(?i)cent\s*browser|centbrowser' -or $meta -match '(?i)cent\s*browser|cent\s*studio') {
-        $centVerDir = Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } | Sort-Object Name -Descending | Select-Object -First 1
-        $verMaj = if ($ver -match '^(\d+)\.') { [int]$Matches[1] } else { 0 }
-        $displayVer = if ($verMaj -ge 40 -and $centVerDir -and $centVerDir.Name -ne $ver) { "$($centVerDir.Name) (Cr $ver)" } elseif ($ver -ne 'unknown') { $ver } elseif ($centVerDir) { $centVerDir.Name } else { 'unknown' }
-        return @{ Id='cent'; Name='Cent Browser'; Engine='Chromium'; Version=$displayVer; Mode=$mode; Mv2Safe=$true }
+    $inStd = $false
+    foreach ($r in $INSTALL_ROOTS) {
+        if ($ExePath.StartsWith($r, [StringComparison]::OrdinalIgnoreCase)) { $inStd = $true; break }
     }
-    if ($file -eq 'librewolf.exe' -or $meta -match '(?i)librewolf' -or $ExePath -match '(?i)\\librewolf\\') {
-        return @{ Id='librewolf'; Name='LibreWolf'; Engine='Gecko'; Version=$ver; Mode=$mode; Mv2Safe=$true }
+    $hasMarker = (Test-Path -LiteralPath (Join-Path $dir '.portable')) -or
+                 (Test-Path -LiteralPath (Join-Path $dir 'cb_config.ini')) -or
+                 (Test-Path -LiteralPath (Join-Path $dir 'stp.viv')) -or
+                 (Test-Path -LiteralPath (Join-Path $dir 'User Data')) -or
+                 (Test-Path -LiteralPath (Join-Path $dir 'Data\profile')) -or
+                 ($parent -and (Test-Path -LiteralPath (Join-Path $parent '.portable'))) -or
+                 ($parent -and (Test-Path -LiteralPath (Join-Path $parent 'stp.viv'))) -or
+                 ($ExePath -match '(?i)portable')
+    $mode = if ($hasMarker -or -not $inStd) { 'Portable' } else { 'Installed' }
+
+    # Turbo Browser and other Chromium forks ship chrome.dll / chrome_elf.dll (in root or version subdir).
+    $isCr = (Test-Path -LiteralPath (Join-Path $dir 'chrome.dll')) -or
+            (Test-Path -LiteralPath (Join-Path $dir 'chrome_elf.dll')) -or
+            (Test-Path -LiteralPath (Join-Path $dir 'icudtl.dat')) -or
+            (Test-Path -LiteralPath (Join-Path $dir 'resources.pak')) -or
+            [bool](Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue | Where-Object {
+                (Test-Path -LiteralPath (Join-Path $_.FullName 'chrome.dll')) -or
+                (Test-Path -LiteralPath (Join-Path $_.FullName 'chrome_elf.dll'))
+            } | Select-Object -First 1)
+
+    # Turbo strips chrome://policy (tbrowser/Turbo-Browser#724), so PolicyKey is $null.
+    # Require Chromium layout/metadata so unrelated turbo.exe tools (e.g. Turborepo) are ignored.
+    if (($file -eq 'turbo.exe' -and ($isCr -or $meta -match '(?i)turbo\s*browser|chromium' -or (Test-Path -LiteralPath (Join-Path $dir '.portable')))) -or
+        ($file -eq 'chrome.exe' -and ($meta -match '(?i)\bturbo\s*browser\b' -or $ExePath -match '(?i)\\turbo(?:[\s_-]|\\)'))) {
+        return @{ Id='turbo'; Name='Turbo Browser'; Engine='Chromium'; PolicyKey=$null; Version=$ver; Major=$maj; Mode=$mode }
     }
-    if ($file -eq 'waterfox.exe' -or $meta -match '(?i)waterfox' -or $ExePath -match '(?i)\\waterfox\\') {
-        return @{ Id='waterfox'; Name='Waterfox'; Engine='Gecko'; Version=$ver; Mode=$mode; Mv2Safe=$true }
+    if ((Test-Path -LiteralPath (Join-Path $dir 'cb_config.ini')) -or (Test-Path -LiteralPath (Join-Path $dir 'centbrowserupdater.exe')) -or $meta -match '(?i)cent\s*(browser|studio)' -or $ExePath -match '(?i)cent\s*browser') {
+        return @{ Id='cent'; Name='Cent Browser'; Engine='Chromium'; PolicyKey=$null; Version=$ver; Major=$maj; Mode=$mode }
     }
-    if ($file -in @('floorp.exe','zen.exe') -or $meta -match '(?i)floorp|\bzen\b' -or $ExePath -match '(?i)floorp|zen browser') {
-        $fn = if ($file -eq 'zen.exe' -or $ExePath -match '(?i)zen') { 'Zen Browser' } else { 'Floorp' }
-        return @{ Id='floorp'; Name=$fn; Engine='Gecko'; Version=$ver; Mode=$mode; Mv2Safe=$true }
+    if ($file -eq 'librewolf.exe' -or $meta -match '(?i)librewolf') { return @{ Id='librewolf'; Name='LibreWolf'; Engine='Gecko'; PolicyKey=$null; Version=$ver; Major=$maj; Mode=$mode } }
+    if ($file -eq 'waterfox.exe'  -or $meta -match '(?i)waterfox')  { return @{ Id='waterfox';  Name='Waterfox';  Engine='Gecko'; PolicyKey=$null; Version=$ver; Major=$maj; Mode=$mode } }
+    if ($file -eq 'floorp.exe'    -or $meta -match '(?i)floorp')    { return @{ Id='floorp';    Name='Floorp';    Engine='Gecko'; PolicyKey=$null; Version=$ver; Major=$maj; Mode=$mode } }
+    if ($file -eq 'zen.exe'       -or $meta -match '(?i)\bzen\b')   { return @{ Id='zen';       Name='Zen Browser'; Engine='Gecko'; PolicyKey=$null; Version=$ver; Major=$maj; Mode=$mode } }
+    if ($file -eq 'firefox.exe'   -or $meta -match '(?i)firefox')   { return @{ Id='firefox';   Name='Mozilla Firefox'; Engine='Gecko'; PolicyKey=$null; Version=$ver; Major=$maj; Mode=$mode } }
+    if ($file -eq 'msedge.exe') { return @{ Id='edge'; Name='Microsoft Edge'; Engine='Chromium'; PolicyKey='Microsoft\Edge'; Version=$ver; Major=$maj; Mode=$mode } }
+    if ($file -eq 'brave.exe'     -or $meta -match '(?i)\bbrave\b') { return @{ Id='brave'; Name='Brave'; Engine='Chromium'; PolicyKey='BraveSoftware\Brave'; Version=$ver; Major=$maj; Mode=$mode } }
+    if ($file -eq 'vivaldi.exe'   -or $meta -match '(?i)vivaldi')   { return @{ Id='vivaldi'; Name='Vivaldi'; Engine='Chromium'; PolicyKey='Vivaldi'; Version=$ver; Major=$maj; Mode=$mode } }
+    if ($file -eq 'opera.exe'     -or $meta -match '(?i)\bopera\b') {
+        $on = if ($ExePath -match '(?i)opera\s*gx') { 'Opera GX' } else { 'Opera' }
+        return @{ Id='opera'; Name=$on; Engine='Chromium'; PolicyKey=$null; Version=$ver; Major=$maj; Mode=$mode }
     }
-    if ($file -eq 'firefox.exe' -or $meta -match '(?i)firefox|mullvad browser|mercury') {
-        if ($ExePath -match '(?i)developer edition|nightly' -or $meta -match '(?i)developer edition|nightly') {
-            return @{ Id='firefoxdev'; Name='Firefox Dev/Nightly'; Engine='Gecko'; Version=$ver; Mode=$mode; Mv2Safe=$true }
-        }
-        $fn = if ($prod -and $prod -notmatch '(?i)^firefox$') { $prod } else { 'Mozilla Firefox' }
-        return @{ Id='firefox'; Name=$fn; Engine='Gecko'; Version=$ver; Mode=$mode; Mv2Safe=$true }
-    }
-    if ($file -eq 'msedge.exe' -or $meta -match '(?i)microsoft edge') { return @{ Id='edge'; Name='Microsoft Edge'; Engine='Chromium'; Version=$ver; Mode=$mode; Mv2Safe=$false } }
-    if ($file -eq 'brave.exe' -or $meta -match '(?i)\bbrave\b') { return @{ Id='brave'; Name='Brave'; Engine='Chromium'; Version=$ver; Mode=$mode; Mv2Safe=$true } }
-    if ($file -eq 'vivaldi.exe' -or $meta -match '(?i)vivaldi') { return @{ Id='vivaldi'; Name='Vivaldi'; Engine='Chromium'; Version=$ver; Mode=$mode; Mv2Safe=$false } }
-    if ($file -eq 'opera.exe' -or $meta -match '(?i)\bopera\b') { return @{ Id='opera'; Name='Opera'; Engine='Chromium'; Version=$ver; Mode=$mode; Mv2Safe=$false } }
-    if ($meta -match '(?i)yandex' -or $ExePath -match '(?i)yandexbrowser') { return @{ Id='yandex'; Name='Yandex Browser'; Engine='Chromium'; Version=$ver; Mode=$mode; Mv2Safe=$false } }
+    if ($meta -match '(?i)yandex' -or $ExePath -match '(?i)yandexbrowser') { return @{ Id='yandex'; Name='Yandex Browser'; Engine='Chromium'; PolicyKey=$null; Version=$ver; Major=$maj; Mode=$mode } }
     if ($file -in @('thorium.exe','supermium.exe') -or $meta -match '(?i)thorium|supermium' -or $ExePath -match '(?i)thorium|supermium') {
         $tn = if ($meta -match '(?i)supermium' -or $ExePath -match '(?i)supermium') { 'Supermium' } else { 'Thorium' }
-        return @{ Id='thorium'; Name=$tn; Engine='Chromium'; Version=$ver; Mode=$mode; Mv2Safe=$true }
+        return @{ Id='thorium'; Name=$tn; Engine='Chromium'; PolicyKey=$null; Version=$ver; Major=$maj; Mode=$mode }
     }
     if ($comp -match '(?i)google' -or $prod -match '(?i)^google chrome' -or $ExePath -match '(?i)\\google\\chrome\\') {
-        return @{ Id='chrome'; Name='Google Chrome'; Engine='Chromium'; Version=$ver; Mode=$mode; Mv2Safe=$false }
+        return @{ Id='chrome'; Name='Google Chrome'; Engine='Chromium'; PolicyKey='Google\Chrome'; Version=$ver; Major=$maj; Mode=$mode }
     }
-    $isCrLayout = (Test-Path (Join-Path $dir 'chrome.dll')) -or (Test-Path (Join-Path $dir 'icudtl.dat')) -or (Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'chrome.dll') } | Select-Object -First 1)
-    if ($isCrLayout -or $meta -match '(?i)chromium|iron|slimjet|catsxp|cromite|helium') {
-        $cn = if ($prod -and $prod -notmatch '(?i)^chrome$') { $prod } else { 'Chromium / Fork' }
-        return @{ Id='chromium'; Name=$cn; Engine='Chromium'; Version=$ver; Mode=$mode; Mv2Safe=$true }
-    }
-    return $null
-}
-
-function Find-UserDataDir($BrowserObj) {
-    $candidates = @()
-    if ($BrowserObj.Dir) {
-        $candidates += (Join-Path $BrowserObj.Dir 'User Data')
-        $candidates += (Join-Path (Split-Path $BrowserObj.Dir -Parent) 'User Data')
-    }
-    switch ($BrowserObj.Id) {
-        'cent'     { $candidates += (Join-Path $env:LOCALAPPDATA 'CentBrowser\User Data') }
-        'chrome'   { $candidates += (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data') }
-        'edge'     { $candidates += (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data') }
-        'brave'    { $candidates += (Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\User Data') }
-        'vivaldi'  { $candidates += (Join-Path $env:LOCALAPPDATA 'Vivaldi\User Data') }
-        'chromium' { $candidates += (Join-Path $env:LOCALAPPDATA 'Chromium\User Data') }
-        'thorium'  { $candidates += (Join-Path $env:LOCALAPPDATA 'Thorium\User Data') }
-        'opera'    { $candidates += (Join-Path $env:APPDATA 'Opera Software\Opera Stable') }
-        'yandex'   { $candidates += (Join-Path $env:LOCALAPPDATA 'Yandex\YandexBrowser\User Data') }
-    }
-    foreach ($c in $candidates) {
-        if ($c -and ((Test-Path (Join-Path $c 'Local State')) -or (Test-Path (Join-Path $c 'Default')))) { return $c }
+    if ($isCr -or $meta -match '(?i)chromium|iron|slimjet|catsxp|cromite|helium') {
+        $cn = if ($prod -and $prod -notmatch '(?i)^chrome$') { $prod } else { 'Chromium' }
+        return @{ Id='chromium'; Name=$cn; Engine='Chromium'; PolicyKey='Chromium'; Version=$ver; Major=$maj; Mode=$mode }
     }
     return $null
 }
 
-function Find-InstalledUboInfo([string]$UserDataDir) {
-    if (-not $UserDataDir -or -not (Test-Path -LiteralPath $UserDataDir)) { return $null }
-    $profiles = @(Get-ChildItem -LiteralPath $UserDataDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'Default' -or $_.Name -like 'Profile *' })
+# ---------------- User Data, profile, and uBO detection ----------------
+function Test-ChromiumUserData([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
+    foreach ($m in @('Local State','Default\Preferences','Default\Secure Preferences','Default','lockfile','Preferences')) {
+        if (Test-Path -LiteralPath (Join-Path $Path $m)) { return $true }
+    }
+    return $false
+}
+
+function Select-BestUserData([string[]]$Candidates, [bool]$PreferLocked) {
+    $valid = New-Object System.Collections.Generic.List[string]
+    $seen  = @{}
+    foreach ($c in $Candidates) {
+        if (-not $c) { continue }
+        $k = $c.TrimEnd('\').ToLowerInvariant()
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        if (Test-ChromiumUserData $c) { $valid.Add($c) }
+    }
+    if ($valid.Count -eq 0) { return $null }
+    if ($PreferLocked) {
+        foreach ($v in $valid) {
+            if (Test-Path -LiteralPath (Join-Path $v 'lockfile')) { return $v }
+        }
+    }
+    return $valid[0]
+}
+
+function Find-ChromiumUserData([string]$Id, [string]$ExeDir, $RunInfo, [string]$Override, [string]$Mode) {
+    # Never falls back to $ExeDir: Chromium stores extensions under (User Data)\(Profile)\Extensions.
+    if ($Override -and (Test-Path -LiteralPath $Override -PathType Container)) {
+        return @{ Path = [IO.Path]::GetFullPath($Override); Source = 'param' }
+    }
+    if ($RunInfo -and $RunInfo.LiveUserData -and (Test-Path -LiteralPath $RunInfo.LiveUserData -PathType Container)) {
+        return @{ Path = $RunInfo.LiveUserData; Source = $RunInfo.LiveSource }
+    }
+    $isRun  = [bool]$RunInfo
+    $leaf   = Split-Path $ExeDir -Leaf
+    $parent = Split-Path $ExeDir -Parent
+    $isSub  = $leaf -match '^(?i)(Application|App|bin|Chrome-bin|Chromium-bin|Brave-bin|core|\d+\.\d+\.\d+\.\d+)$'
+    $subNames = @('User Data','UserData','Data\profile','Data\Profiles','data','profile\data','profile')
+
+    $rel = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $subNames) { $rel.Add((Join-Path $ExeDir $s)) }
+    if ($parent -and $parent -ne [IO.Path]::GetPathRoot($parent)) {
+        if ($isSub -or (Test-Path -LiteralPath (Join-Path $parent '.portable'))) {
+            foreach ($s in $subNames) { $rel.Add((Join-Path $parent $s)) }
+        }
+        $grand = Split-Path $parent -Parent
+        if ($grand -and $grand -ne [IO.Path]::GetPathRoot($grand) -and ((Split-Path $parent -Leaf) -match '^(?i)(App|Application)$')) {
+            foreach ($s in @('Data\profile','Data\Profiles','User Data','UserData','data')) { $rel.Add((Join-Path $grand $s)) }
+        }
+    }
+    $hit = Select-BestUserData $rel.ToArray() $isRun
+    if ($hit) { return @{ Path = $hit; Source = $(if ($Mode -eq 'Portable') { 'portable-dir' } else { 'app-layout' }) } }
+
+    # Shallow Local State probe (depth 2) for non-standard portable subfolders
+    $probeRoots = @($ExeDir)
+    if ($isSub -and $parent -and $parent -ne [IO.Path]::GetPathRoot($parent)) { $probeRoots += $parent }
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($pr in $probeRoots) {
+        foreach ($ls in @(Get-ChildItem -LiteralPath $pr -Filter 'Local State' -File -Recurse -Depth 2 -ErrorAction SilentlyContinue)) {
+            if ($ls.DirectoryName -ine $ExeDir) { $found.Add($ls.DirectoryName) }
+        }
+    }
+    $hit = Select-BestUserData $found.ToArray() $isRun
+    if ($hit) { return @{ Path = $hit; Source = 'local-state' } }
+
+    # Standard AppData locations (also covers Turbo extracted without .portable)
+    $std = New-Object System.Collections.Generic.List[string]
+    switch ($Id) {
+        'turbo' {
+            foreach ($p in @("$env:LOCALAPPDATA\Turbo\User Data","$env:LOCALAPPDATA\TurboBrowser\User Data","$env:LOCALAPPDATA\Turbo Browser\User Data","$env:APPDATA\Turbo\User Data")) { $std.Add($p) }
+            foreach ($d in @(Get-ChildItem -LiteralPath $env:LOCALAPPDATA -Directory -Filter '*Turbo*' -ErrorAction SilentlyContinue)) {
+                $std.Add((Join-Path $d.FullName 'User Data')); $std.Add((Join-Path $d.FullName 'UserData'))
+            }
+        }
+        'edge'     { $std.Add("$env:LOCALAPPDATA\Microsoft\Edge\User Data") }
+        'chrome'   { $std.Add("$env:LOCALAPPDATA\Google\Chrome\User Data") }
+        'brave'    { $std.Add("$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\User Data") }
+        'vivaldi'  { $std.Add("$env:LOCALAPPDATA\Vivaldi\User Data") }
+        'cent'     { $std.Add("$env:LOCALAPPDATA\CentBrowser\User Data") }
+        'chromium' { $std.Add("$env:LOCALAPPDATA\Chromium\User Data") }
+        'thorium'  { $std.Add("$env:LOCALAPPDATA\Thorium\User Data"); $std.Add("$env:LOCALAPPDATA\Supermium\User Data") }
+        'yandex'   { $std.Add("$env:LOCALAPPDATA\Yandex\YandexBrowser\User Data") }
+        'opera'    {
+            if ($ExeDir -match '(?i)opera\s*gx') {
+                $std.Add("$env:APPDATA\Opera Software\Opera GX Stable"); $std.Add("$env:APPDATA\Opera Software\Opera Stable")
+            } else {
+                $std.Add("$env:APPDATA\Opera Software\Opera Stable"); $std.Add("$env:APPDATA\Opera Software\Opera GX Stable")
+            }
+        }
+    }
+    $hit = Select-BestUserData $std.ToArray() $isRun
+    if ($hit) { return @{ Path = $hit; Source = 'appdata' } }
+    return $null
+}
+
+function Get-ChromiumProfiles([string]$UdDir, [string]$Preferred) {
+    $list = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    $add = {
+        param([string]$p)
+        if (-not $p -or -not (Test-Path -LiteralPath $p -PathType Container)) { return }
+        $k = $p.TrimEnd('\').ToLowerInvariant()
+        if (-not $seen.ContainsKey($k)) { $seen[$k] = $true; $list.Add($p) }
+    }
+    if ($Preferred) { . $add (Join-Path $UdDir $Preferred) }
+    . $add (Join-Path $UdDir 'Default')
+    foreach ($d in @(Get-ChildItem -LiteralPath $UdDir -Directory -Filter 'Profile *' -ErrorAction SilentlyContinue)) {
+        . $add $d.FullName
+    }
+    $ls = Join-Path $UdDir 'Local State'
+    if (Test-Path -LiteralPath $ls -PathType Leaf) {
+        try {
+            $lsObj = Get-Content -LiteralPath $ls -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($lsObj.profile -and $lsObj.profile.info_cache) {
+                foreach ($prop in $lsObj.profile.info_cache.PSObject.Properties) {
+                    if ($prop.Name -notin @('System Profile','Guest Profile')) { . $add (Join-Path $UdDir $prop.Name) }
+                }
+            }
+        } catch { }
+    }
+    if ($list.Count -eq 0 -and (Test-Path -LiteralPath (Join-Path $UdDir 'Preferences') -PathType Leaf)) {
+        . $add $UdDir                                      # flat Opera profile layout
+    }
+    return $list.ToArray()
+}
+
+function Get-PrefExtensionEntries([string]$Json) {
+    $out = New-Object System.Collections.Generic.List[object]
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $obj = $Json | ConvertFrom-Json -AsHashtable
+        $s = if ($obj -and $obj['extensions']) { $obj['extensions']['settings'] } else { $null }
+        if ($s -is [System.Collections.IDictionary]) {
+            foreach ($k in $s.Keys) {
+                $v = $s[$k]
+                if ($v -is [System.Collections.IDictionary] -and $v['path']) {
+                    $out.Add([pscustomobject]@{ Id = [string]$k; Path = [string]$v['path'] })
+                }
+            }
+        }
+    } else {
+        $obj = $Json | ConvertFrom-Json
+        if ($obj -and $obj.extensions -and $obj.extensions.settings) {
+            foreach ($prop in $obj.extensions.settings.PSObject.Properties) {
+                if ($prop.Value -and $prop.Value.path) {
+                    $out.Add([pscustomobject]@{ Id = [string]$prop.Name; Path = [string]$prop.Value.path })
+                }
+            }
+        }
+    }
+    return $out.ToArray()
+}
+
+function Find-InstalledChromiumUbo([string]$UdDir, [string]$Preferred) {
+    if (-not $UdDir -or -not (Test-Path -LiteralPath $UdDir -PathType Container)) { return $null }
     $best = $null; $bestVer = $null
-    foreach ($p in $profiles) {
-        # Check packed installs under Extensions\<id>\<ver>\manifest.json
-        $extRoot = Join-Path $p.FullName 'Extensions'
-        if (Test-Path $extRoot) {
-            foreach ($idDir in (Get-ChildItem -LiteralPath $extRoot -Directory -ErrorAction SilentlyContinue)) {
-                foreach ($mf in (Get-ChildItem -Path (Join-Path $idDir.FullName '*\manifest.json') -ErrorAction SilentlyContinue)) {
+    foreach ($profDir in @(Get-ChromiumProfiles $UdDir $Preferred)) {
+        $profName = Split-Path $profDir -Leaf
+        $extRoot  = Join-Path $profDir 'Extensions'
+        if (Test-Path -LiteralPath $extRoot -PathType Container) {
+            foreach ($idDir in @(Get-ChildItem -LiteralPath $extRoot -Directory -ErrorAction SilentlyContinue)) {
+                foreach ($verDir in @(Get-ChildItem -LiteralPath $idDir.FullName -Directory -ErrorAction SilentlyContinue)) {
+                    $mf = Join-Path $verDir.FullName 'manifest.json'
+                    if (-not (Test-Path -LiteralPath $mf -PathType Leaf)) { continue }
                     try {
-                        $m = Get-Content -Raw -Encoding UTF8 $mf.FullName | ConvertFrom-Json
-                        $nm = [string]$m.name
-                        if ($m -and ($nm -eq 'uBlock Origin' -or $nm -eq 'uBlock Origin development build')) {
-                            $vStr = [string]$m.version
-                            $vObj = ConvertTo-UboComparableVersion $vStr
-                            if ($null -eq $best -or ($vObj -and (-not $bestVer -or $vObj -gt $bestVer))) {
-                                $bestVer = $vObj
-                                $best = @{ Id = $idDir.Name; Version = $vStr; Name = $nm; Profile = $p.Name; IsUnpacked = $false; UnpackedPath = $null }
+                        $m = Get-Content -LiteralPath $mf -Raw -Encoding UTF8 | ConvertFrom-Json
+                        $isUbo = ($idDir.Name -in @($EDGE_ID, $CWS_ID)) -or
+                                 ([string]$m.name -in @('uBlock Origin','uBlock Origin development build'))
+                        if (-not $isUbo) { continue }
+                        $vStr = Get-ManifestVersion $m
+                        $vObj = ConvertTo-UboVersion $vStr
+                        if ($null -eq $best -or ($vObj -and (-not $bestVer -or $vObj -gt $bestVer))) {
+                            $bestVer = $vObj
+                            $best = [pscustomobject]@{
+                                Id = $idDir.Name; Version = $vStr; Profile = $profName
+                                ProfilePath = $profDir; IsFlatProfile = ($profDir.TrimEnd('\') -ieq $UdDir.TrimEnd('\'))
+                                ExtDir = $verDir.FullName; ManifestTimeUtc = (Get-Item -LiteralPath $mf).LastWriteTimeUtc
+                                IsUnpacked = $false; UnpackedPath = $null
                             }
                         }
                     } catch { }
                 }
             }
         }
-        # Also check unpacked installs registered in Preferences (enables silent in-place update)
-        $prefFile = Join-Path $p.FullName 'Preferences'
-        if (Test-Path -LiteralPath $prefFile) {
+        foreach ($pfName in @('Preferences','Secure Preferences')) {
+            $pf = Join-Path $profDir $pfName
+            if (-not (Test-Path -LiteralPath $pf -PathType Leaf)) { continue }
             try {
-                $prefs = Get-Content -Raw -Encoding UTF8 $prefFile | ConvertFrom-Json
-                if ($prefs.extensions -and $prefs.extensions.settings) {
-                    foreach ($prop in $prefs.extensions.settings.PSObject.Properties) {
-                        $entry = $prop.Value
-                        $ep = [string]$entry.path
-                        if (-not $ep -or -not [System.IO.Path]::IsPathRooted($ep)) { continue }
-                        $mfPath = Join-Path $ep 'manifest.json'
-                        if (-not (Test-Path -LiteralPath $mfPath)) { continue }
-                        $m = Get-Content -Raw -Encoding UTF8 $mfPath | ConvertFrom-Json
-                        $nm = [string]$m.name
-                        if ($m -and ($nm -eq 'uBlock Origin' -or $nm -eq 'uBlock Origin development build')) {
-                            $vStr = [string]$m.version
-                            $vObj = ConvertTo-UboComparableVersion $vStr
-                            if ($null -eq $best -or ($vObj -and (-not $bestVer -or $vObj -gt $bestVer))) {
-                                $bestVer = $vObj
-                                $best = @{ Id = $prop.Name; Version = $vStr; Name = $nm; Profile = $p.Name; IsUnpacked = $true; UnpackedPath = $ep }
-                            }
+                foreach ($e in @(Get-PrefExtensionEntries (Get-Content -LiteralPath $pf -Raw -Encoding UTF8))) {
+                    if (-not [IO.Path]::IsPathRooted($e.Path)) { continue }
+                    if ($e.Path.StartsWith($extRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
+                    $mf = Join-Path $e.Path 'manifest.json'
+                    if (-not (Test-Path -LiteralPath $mf -PathType Leaf)) { continue }
+                    $m = Get-Content -LiteralPath $mf -Raw -Encoding UTF8 | ConvertFrom-Json
+                    if ([string]$m.name -notin @('uBlock Origin','uBlock Origin development build')) { continue }
+                    $vStr = Get-ManifestVersion $m
+                    $vObj = ConvertTo-UboVersion $vStr
+                    if ($null -eq $best -or ($vObj -and (-not $bestVer -or $vObj -gt $bestVer))) {
+                        $bestVer = $vObj
+                        $best = [pscustomobject]@{
+                            Id = $e.Id; Version = $vStr; Profile = $profName
+                            ProfilePath = $profDir; IsFlatProfile = ($profDir.TrimEnd('\') -ieq $UdDir.TrimEnd('\'))
+                            ExtDir = $e.Path; ManifestTimeUtc = (Get-Item -LiteralPath $mf).LastWriteTimeUtc
+                            IsUnpacked = $true; UnpackedPath = $e.Path
                         }
                     }
                 }
@@ -309,39 +899,408 @@ function Find-InstalledUboInfo([string]$UserDataDir) {
     return $best
 }
 
-function Find-InstalledGeckoUboInfo([string]$BrowserId) {
-    $roots = switch ($BrowserId) {
-        'librewolf' { @("$env:APPDATA\librewolf\Profiles") }
-        'waterfox'  { @("$env:APPDATA\Waterfox\Profiles") }
-        'floorp'    { @("$env:APPDATA\Floorp\Profiles", "$env:APPDATA\zen\Profiles") }
-        default     { @("$env:APPDATA\Mozilla\Firefox\Profiles") }
+function Find-GeckoProfiles([string]$Id, [string]$ExeDir, $RunInfo, [string]$Mode) {
+    $out = New-Object System.Collections.Generic.List[string]
+    if ($RunInfo -and $RunInfo.GeckoProfile -and (Test-Path -LiteralPath $RunInfo.GeckoProfile -PathType Container)) {
+        $out.Add($RunInfo.GeckoProfile)
+        return @{ Profiles = $out.ToArray(); Source = 'cmdline' }
     }
-    $bestVer = $null; $bestStr = $null
-    foreach ($r in $roots) {
-        if (-not (Test-Path -LiteralPath $r)) { continue }
-        foreach ($p in (Get-ChildItem -LiteralPath $r -Directory -ErrorAction SilentlyContinue)) {
-            $ej = Join-Path $p.FullName 'extensions.json'
-            if (Test-Path -LiteralPath $ej) {
-                try {
-                    $data = Get-Content -Raw -Encoding UTF8 $ej | ConvertFrom-Json
-                    foreach ($a in @($data.addons)) {
-                        if ($a.id -eq $FirefoxAddonId -and $a.active -ne $false) {
-                            $vStr = [string]$a.version
-                            $vObj = ConvertTo-UboComparableVersion $vStr
-                            if (-not $bestStr -or ($vObj -and (-not $bestVer -or $vObj -gt $bestVer))) { $bestVer = $vObj; $bestStr = $vStr }
-                        }
-                    }
-                } catch { }
-            }
+    $parent = Split-Path $ExeDir -Parent
+    $grand  = if ($parent) { Split-Path $parent -Parent } else { $null }
+    $direct = @((Join-Path $ExeDir 'Data\profile'), (Join-Path $ExeDir 'profile'))
+    if ($parent) { $direct += @((Join-Path $parent 'Data\profile'), (Join-Path $parent 'profile')) }
+    if ($grand)  { $direct += @((Join-Path $grand 'Data\profile')) }   # PortableApps: App\Firefox64\firefox.exe
+    foreach ($d in $direct) {
+        if ((Test-Path -LiteralPath (Join-Path $d 'prefs.js')) -or (Test-Path -LiteralPath (Join-Path $d 'extensions.json'))) {
+            $out.Add($d)
         }
     }
-    if ($bestStr) { return @{ Id = $FirefoxAddonId; Version = $bestStr } }
+    if ($out.Count -gt 0) { return @{ Profiles = $out.ToArray(); Source = 'portable-dir' } }
+    if ($Mode -eq 'Portable') {
+        foreach ($r in @((Join-Path $ExeDir 'Profiles'), $(if ($parent) { Join-Path $parent 'Profiles' }))) {
+            if ($r -and (Test-Path -LiteralPath $r -PathType Container)) {
+                foreach ($sub in @(Get-ChildItem -LiteralPath $r -Directory -ErrorAction SilentlyContinue)) { $out.Add($sub.FullName) }
+            }
+        }
+        if ($out.Count -gt 0) { return @{ Profiles = $out.ToArray(); Source = 'portable-dir' } }
+    }
+    $appRoot = switch ($Id) {
+        'librewolf' { "$env:APPDATA\librewolf\Profiles" }
+        'waterfox'  { "$env:APPDATA\Waterfox\Profiles" }
+        'floorp'    { "$env:APPDATA\Floorp\Profiles" }
+        'zen'       { "$env:APPDATA\zen\Profiles" }
+        default     { "$env:APPDATA\Mozilla\Firefox\Profiles" }
+    }
+    if (Test-Path -LiteralPath $appRoot -PathType Container) {
+        foreach ($sub in @(Get-ChildItem -LiteralPath $appRoot -Directory -ErrorAction SilentlyContinue)) { $out.Add($sub.FullName) }
+        if ($out.Count -gt 0) { return @{ Profiles = $out.ToArray(); Source = 'appdata' } }
+    }
+    return @{ Profiles = @(); Source = 'none' }
+}
+
+function Find-InstalledGeckoUbo([string[]]$Profiles) {
+    $best = $null; $bestVer = $null
+    foreach ($profDir in $Profiles) {
+        $ej = Join-Path $profDir 'extensions.json'
+        if (-not (Test-Path -LiteralPath $ej -PathType Leaf)) { continue }
+        try {
+            $data = Get-Content -LiteralPath $ej -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($a in @($data.addons)) {
+                if ($a.id -eq $FF_ID -and $a.active -ne $false) {
+                    $vStr = [string]$a.version
+                    $vObj = ConvertTo-UboVersion $vStr
+                    if ($null -eq $best -or ($vObj -and (-not $bestVer -or $vObj -gt $bestVer))) {
+                        $bestVer = $vObj
+                        $best = [pscustomobject]@{ Id = $FF_ID; Version = $vStr; Profile = (Split-Path $profDir -Leaf); IsUnpacked = $false; UnpackedPath = $null }
+                    }
+                }
+            }
+        } catch { }
+    }
+    return $best
+}
+
+# ---------------- policy and install helpers ----------------
+function Set-RegKey([string]$Path) {
+    # Guarded so New-Item -Force never wipes an existing registry key and its values.
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
+}
+
+function Get-JsonMember($Parent, [string]$Name) {
+    $prop = $Parent.PSObject.Properties[$Name]
+    if (-not $prop -or $null -eq $prop.Value) {
+        $child = [pscustomobject]@{}
+        $Parent | Add-Member -NotePropertyName $Name -NotePropertyValue $child -Force
+        return $child
+    }
+    return $prop.Value
+}
+
+function Set-ChromiumPolicy([string]$PolicyKey, [string]$AdminJson, [string[]]$ExtraIds, [bool]$WriteForceList, [string]$Hive = 'HKLM') {
+    $root = "${Hive}:\SOFTWARE\Policies\$PolicyKey"
+    Set-RegKey $root
+    $rk = Get-Item -LiteralPath $root
+    if ($Hive -eq 'HKLM') {
+        # Clean up the invalid REG_MULTI_SZ value written by rev 1.5.1 if present
+        if ($null -ne $rk.GetValue('ExtensionInstallForcelist')) {
+            Remove-ItemProperty -LiteralPath $root -Name 'ExtensionInstallForcelist' -ErrorAction SilentlyContinue
+        }
+        if ($null -eq $rk.GetValue('ExtensionManifestV2Availability')) {
+            New-ItemProperty -LiteralPath $root -Name 'ExtensionManifestV2Availability' -Value 2 -PropertyType DWord -Force | Out-Null
+        }
+    }
+    if ($WriteForceList) {
+        $flKey = Join-Path $root 'ExtensionInstallForcelist'
+        Set-RegKey $flKey
+        $entry = "$EDGE_ID;$EDGE_FEED"
+        $props = Get-ItemProperty -LiteralPath $flKey -ErrorAction SilentlyContinue
+        $max = 0; $exists = $false
+        if ($props) {
+            foreach ($p in $props.PSObject.Properties) {
+                if ($p.Name -like 'PS*') { continue }
+                $val = [string]$p.Value
+                if ($val -like "$LEGACY_TYPO*") {
+                    Remove-ItemProperty -LiteralPath $flKey -Name $p.Name -ErrorAction SilentlyContinue
+                    continue
+                }
+                if ($val -eq $entry -or $val -like "$EDGE_ID;*") { $exists = $true }
+                $n = 0
+                if ([int]::TryParse($p.Name, [ref]$n) -and $n -gt $max) { $max = $n }
+            }
+        }
+        if (-not $exists) {
+            New-ItemProperty -LiteralPath $flKey -Name ([string]($max + 1)) -Value $entry -PropertyType String -Force | Out-Null
+        }
+    }
+    if ($AdminJson) {
+        $ids = @($EDGE_ID) + @($ExtraIds | Where-Object { $_ }) | Select-Object -Unique
+        foreach ($id in $ids) {
+            $pk = Join-Path $root "3rdparty\extensions\$id\policy"
+            Set-RegKey $pk
+            New-ItemProperty -LiteralPath $pk -Name 'adminSettings' -Value $AdminJson -PropertyType String -Force | Out-Null
+        }
+    }
+    $typoKey = Join-Path $root "3rdparty\extensions\$LEGACY_TYPO"
+    if (Test-Path -LiteralPath $typoKey) { Remove-Item -LiteralPath $typoKey -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Set-ChromiumAdminSettingsHkcu([string]$PolicyKey, [string]$AdminJson, [string[]]$ExtraIds) {
+    # HKCU\SOFTWARE\Policies is writable for some accounts without elevation and restricted for standard users.
+    try {
+        Set-ChromiumPolicy $PolicyKey $AdminJson $ExtraIds $false 'HKCU'
+        return $true
+    } catch { return $false }
+}
+
+function Test-AdminSettingsPresent($B) {
+    if ($B.Engine -eq 'Gecko') {
+        $pf = Join-Path $B.Dir 'distribution\policies.json'
+        if (Test-Path -LiteralPath $pf -PathType Leaf) {
+            try {
+                $raw = Get-Content -LiteralPath $pf -Raw -Encoding UTF8
+                if ($raw -match 'adminSettings' -and $raw -match [regex]::Escape($FF_ID)) { return $true }
+            } catch { }
+        }
+        $ms = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\SOFTWARE\Mozilla\ManagedStorage\$FF_ID", '', $null)
+        if ($ms -and (Test-Path -LiteralPath ([string]$ms) -PathType Leaf)) { return $true }
+        return $false
+    }
+    if (-not $B.PolicyKey) { return $false }
+    $id = if ($B.UboId) { $B.UboId } else { $EDGE_ID }
+    foreach ($h in @('HKLM','HKCU')) {
+        $pk = "${h}:\SOFTWARE\Policies\$($B.PolicyKey)\3rdparty\extensions\$id\policy"
+        if (Test-Path -LiteralPath $pk) {
+            $v = (Get-ItemProperty -LiteralPath $pk -Name 'adminSettings' -ErrorAction SilentlyContinue).adminSettings
+            if ($v) { return $true }
+        }
+    }
+    return $false
+}
+
+function Sync-UnpackedDir([string]$Src, [string]$Dst) {
+    if (-not (Test-Path -LiteralPath $Dst)) { New-Item -ItemType Directory -Path $Dst -Force | Out-Null }
+    $srcNames = @(Get-ChildItem -LiteralPath $Src -Force | Select-Object -ExpandProperty Name)
+    foreach ($item in @(Get-ChildItem -LiteralPath $Dst -Force -ErrorAction SilentlyContinue)) {
+        if ($srcNames -notcontains $item.Name) {
+            Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($item in @(Get-ChildItem -LiteralPath $Src -Force)) {
+        Copy-Item -LiteralPath $item.FullName -Destination $Dst -Recurse -Force
+    }
+}
+
+function Start-BrowserWithArg($B, [string[]]$ExtraArgs, [string]$ProfileOverride) {
+    $argList = New-Object System.Collections.Generic.List[string]
+    if ($B.ExplicitUserData) { $argList.Add('"--user-data-dir=' + $B.ExplicitUserData + '"') }
+    $pd = if ($ProfileOverride) { $ProfileOverride } else { $B.ProfileDir }
+    if ($pd) { $argList.Add('"--profile-directory=' + $pd + '"') }
+    foreach ($a in $ExtraArgs) { if ($a) { $argList.Add($a) } }
+    Start-Process -FilePath $B.Exe -ArgumentList ($argList -join ' ') | Out-Null
+}
+
+function Set-GeckoPolicy([string]$ExeDir, [string]$AdminJson, [bool]$WriteExtension = $true) {
+    $dist = Join-Path $ExeDir 'distribution'
+    if (-not (Test-Path -LiteralPath $dist)) { New-Item -ItemType Directory -Path $dist -Force | Out-Null }
+    $file = Join-Path $dist 'policies.json'
+    $pol  = if (Test-Path -LiteralPath $file -PathType Leaf) {
+        Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+    } else { [pscustomobject]@{} }
+    $policies = Get-JsonMember $pol 'policies'
+    if ($WriteExtension) {
+        $extSet = Get-JsonMember $policies 'ExtensionSettings'
+        $extSet | Add-Member -NotePropertyName $FF_ID -Force -NotePropertyValue ([pscustomobject]@{
+            installation_mode = 'force_installed'
+            install_url       = $AMO_XPI
+        })
+    }
+    if ($AdminJson) {
+        $tp   = Get-JsonMember $policies '3rdparty'
+        $tpEx = Get-JsonMember $tp 'Extensions'
+        $tpEx | Add-Member -NotePropertyName $FF_ID -Force -NotePropertyValue ([pscustomobject]@{
+            adminSettings = $AdminJson
+        })
+    }
+    [IO.File]::WriteAllText($file, ($pol | ConvertTo-Json -Depth 12), $Utf8NoBom)
+}
+
+function Set-GeckoManagedStorage([string]$AdminJson) {
+    # Per-user Firefox native managed storage manifest (no admin rights required).
+    try {
+        if (-not (Test-Path -LiteralPath $StageDir)) { New-Item -ItemType Directory -Path $StageDir -Force | Out-Null }
+        $mfPath = Join-Path $StageDir "$FF_ID.json"
+        $mfObj  = [ordered]@{
+            name        = $FF_ID
+            description = 'uBlock Origin RU AdList settings'
+            type        = 'storage'
+            data        = [ordered]@{ adminSettings = $AdminJson }
+        }
+        [IO.File]::WriteAllText($mfPath, ($mfObj | ConvertTo-Json -Depth 6), $Utf8NoBom)
+        [Microsoft.Win32.Registry]::SetValue(
+            "HKEY_CURRENT_USER\SOFTWARE\Mozilla\ManagedStorage\$FF_ID",
+            '', $mfPath, [Microsoft.Win32.RegistryValueKind]::String)
+        return $true
+    } catch { return $false }
+}
+
+# ---------------- programmatic settings import (CDP + UIA, no restart) ----------------
+function Get-AppliedStampKey($B, $Ubo) {
+    $scope = if ($B.UserDataDir) { $B.UserDataDir.TrimEnd('\').ToLowerInvariant() } else { $B.Exe.ToLowerInvariant() }
+    $prof  = if ($Ubo -and $Ubo.Profile) { $Ubo.Profile.ToLowerInvariant() } else { 'default' }
+    return "$($B.Id)|$scope|$prof"
+}
+
+function Read-AppliedState([string]$Path) {
+    $st = @{}
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        try {
+            $obj = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($obj) {
+                foreach ($p in $obj.PSObject.Properties) { $st[$p.Name] = $p.Value }
+            }
+        } catch { }
+    }
+    return $st
+}
+
+function Save-AppliedState([hashtable]$State, [string]$Path) {
+    try {
+        if (-not (Test-Path -LiteralPath $StageDir)) { New-Item -ItemType Directory -Path $StageDir -Force | Out-Null }
+        [IO.File]::WriteAllText($Path, ($State | ConvertTo-Json -Depth 5), $Utf8NoBom)
+    } catch { }
+}
+
+function Get-ExePids([string]$ExePath) {
+    $pids = New-Object System.Collections.Generic.List[int]
+    $base = [IO.Path]::GetFileNameWithoutExtension($ExePath)
+    $sawNull = $false
+    foreach ($p in @(Get-Process -Name $base -ErrorAction SilentlyContinue)) {
+        $pp = $null
+        try { $pp = $p.Path } catch { }
+        if (-not $pp) { $sawNull = $true; continue }
+        if ($pp -ieq $ExePath) { $pids.Add([int]$p.Id) }
+    }
+    if ($pids.Count -eq 0 -and $sawNull) {
+        try {
+            $fn = [IO.Path]::GetFileName($ExePath).Replace("'","''")
+            foreach ($r in @(Get-CimInstance Win32_Process -Filter "Name='$fn'" -Property ProcessId,ExecutablePath -ErrorAction Stop)) {
+                if ($r.ExecutablePath -and $r.ExecutablePath -ieq $ExePath) { $pids.Add([int]$r.ProcessId) }
+            }
+        } catch { }
+    }
+    return $pids.ToArray()
+}
+
+function Get-UboStorageSnapshot([string]$ProfilePath, [string]$UdDir, [string]$UboId, [string]$BackupLeaf) {
+    $snap = [pscustomobject]@{
+        Dirs = 0; MaxTs = [int64]0; LeafHits = 0; HasLeaf = $false; HasMarker = $false; Signature = ''
+    }
+    if (-not $UboId) { return $snap }
+    $dirs = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    $addProf = {
+        param([string]$pp)
+        if (-not $pp) { return }
+        $ldb = Join-Path $pp "Local Extension Settings\$UboId"
+        if (-not (Test-Path -LiteralPath $ldb -PathType Container)) { return }
+        $k = $ldb.ToLowerInvariant()
+        if (-not $seen.ContainsKey($k)) { $seen[$k] = $true; $dirs.Add($ldb) }
+    }
+    . $addProf $ProfilePath
+    if ($UdDir -and (Test-Path -LiteralPath $UdDir -PathType Container)) {
+        foreach ($pd in @(Get-ChromiumProfiles $UdDir $null)) { . $addProf $pd }
+    }
+    if ($dirs.Count -eq 0) { return $snap }
+    $snap.Dirs = $dirs.Count
+    $enc   = [Text.Encoding]::GetEncoding(28591)
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $inv   = [Globalization.CultureInfo]::InvariantCulture
+    $leafRx = if ($BackupLeaf) { [regex]::Escape($BackupLeaf) } else { '' }
+    $sigParts = New-Object System.Collections.Generic.List[string]
+    foreach ($ldb in $dirs) {
+        $all = @(Get-ChildItem -LiteralPath $ldb -File -ErrorAction SilentlyContinue | Sort-Object Name)
+        foreach ($f in $all) {
+            $ext = $f.Extension.ToLowerInvariant()
+            if ($ext -notin @('.log','.ldb') -and $f.Name -notlike 'MANIFEST-*' -and $f.Name -ne 'CURRENT') { continue }
+            $fs = $null
+            try {
+                $fs = [IO.FileStream]::new($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+                $len = $fs.Length
+                $sigParts.Add(("{0}:{1}" -f $f.Name, $len))
+                if (($ext -eq '.log' -or $ext -eq '.ldb') -and $len -gt 0 -and $len -lt 10485760) {
+                    $size = [int]$len
+                    $buf  = New-Object byte[] $size
+                    $read = 0
+                    while ($read -lt $size) {
+                        $n = $fs.Read($buf, $read, ($size - $read))
+                        if ($n -le 0) { break }
+                        $read += $n
+                    }
+                    $txt = $enc.GetString($buf, 0, $read)
+                    # Allow up to 48 bytes between key and value in case a 7-byte LevelDB log block header splits the record.
+                    foreach ($m in [regex]::Matches($txt, 'lastRestoreTime.{1,48}?(\d{13}|\d\.\d+[eE]\+\d{2})', [Text.RegularExpressions.RegexOptions]::Singleline)) {
+                        $raw = $m.Groups[1].Value
+                        $ts = [int64]0
+                        if ($raw.Length -eq 13 -and $raw -match '^\d{13}$') {
+                            [void][int64]::TryParse($raw, [ref]$ts)
+                        } else {
+                            $dv = [double]0
+                            if ([double]::TryParse($raw, [Globalization.NumberStyles]::Float, $inv, [ref]$dv) -and $dv -ge 1e12) {
+                                $ts = [int64][math]::Round($dv)
+                            }
+                        }
+                        if ($ts -gt $snap.MaxTs) { $snap.MaxTs = $ts }
+                    }
+                    if ($leafRx) {
+                        $hits = [regex]::Matches($txt, $leafRx, [Text.RegularExpressions.RegexOptions]::IgnoreCase).Count
+                        if ($hits -gt 0) {
+                            $snap.LeafHits += $hits
+                            $snap.HasLeaf = $true
+                        }
+                    }
+                    if (-not $snap.HasMarker -and ($txt.IndexOf('bitblock-mirror', [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                        ($txt.IndexOf('RUS-0', [StringComparison]::Ordinal) -ge 0 -and $txt.IndexOf('RUS-1', [StringComparison]::Ordinal) -ge 0))) {
+                        $snap.HasMarker = $true
+                    }
+                }
+            } catch { }
+            finally { if ($fs) { $fs.Dispose() } }
+        }
+    }
+    $snap.Signature = ($sigParts -join ',')
+    return $snap
+}
+
+function Test-UboSnapshotRestored($Before, $After, [int64]$MinEpochMs) {
+    if (-not $After) { return $null }
+    if ($After.MaxTs -gt 0 -and $After.MaxTs -ge ($MinEpochMs - 5000) -and (-not $Before -or $After.MaxTs -gt $Before.MaxTs)) {
+        return 'lastRestoreTime'
+    }
+    if ($Before -and $After.LeafHits -gt $Before.LeafHits) { return 'lastRestoreFile' }
+    if ($Before -and (-not $Before.HasMarker) -and $After.HasMarker) { return 'ruadlist-marker' }
     return $null
 }
 
-# --- Live DevTools (CDP) helpers (no browser restart when debug port active) --
-$script:CdpSeq = 0
-function Test-LoopbackPort([int]$Port, [int]$TimeoutMs = 600) {
+function Test-UboRestoreInLevelDb([string]$ProfilePath, [string]$UboId, [int64]$MinEpochMs, [string]$BackupLeaf, [string]$UdDir = $null) {
+    $snap = Get-UboStorageSnapshot $ProfilePath $UdDir $UboId $BackupLeaf
+    if ($MinEpochMs -gt 0) {
+        return ($snap.MaxTs -ge ($MinEpochMs - 5000))
+    }
+    return ($snap.HasLeaf -or $snap.MaxTs -gt 0 -or $snap.HasMarker)
+}
+
+function Test-ChromiumUboMatch($Cur, $PrevUbo, [DateTime]$SinceUtc, [bool]$AllowSameIfNewer, [bool]$AllowSame) {
+    if (-not $Cur) { return $false }
+    if (-not $PrevUbo) { return $true }
+    $prevCmp = ConvertTo-UboVersion $PrevUbo.Version
+    $curCmp  = ConvertTo-UboVersion $Cur.Version
+    if ($curCmp -and $prevCmp -and $curCmp -gt $prevCmp) { return $true }
+    if ($AllowSameIfNewer -and $Cur.ManifestTimeUtc -ge $SinceUtc.AddSeconds(-1)) { return $true }
+    if ($AllowSame -and $curCmp -and $prevCmp -and $curCmp -eq $prevCmp) { return $true }
+    return $false
+}
+
+function Wait-ForChromiumUbo($B, $PrevUbo, [int]$Seconds, [string]$Label, [DateTime]$SinceUtc, [bool]$AllowSameIfNewer, [bool]$AllowSame = $false) {
+    if (-not $B.UserDataDir -or $Seconds -le 0) { return $null }
+    $start = Get-Date
+    $deadline = $start.AddSeconds($Seconds)
+    $announced = $false
+    while ((Get-Date) -lt $deadline) {
+        $cur = Find-InstalledChromiumUbo $B.UserDataDir $B.ProfileDir
+        if (Test-ChromiumUboMatch $cur $PrevUbo $SinceUtc $AllowSameIfNewer $AllowSame) {
+            Start-Sleep -Milliseconds 400
+            return $cur
+        }
+        if (-not $announced -and ((Get-Date) - $start).TotalSeconds -ge 1.5) {
+            Write-Tag 'WAIT' ("{0}: waiting up to {1}s for uBlock Origin install confirmation..." -f $Label, $Seconds) 'Cyan'
+            $announced = $true
+        }
+        Start-Sleep -Milliseconds 400
+    }
+    return $null
+}
+
+function Test-LoopbackPort([int]$Port, [int]$TimeoutMs = 500) {
     if ($Port -le 0 -or $Port -gt 65535) { return $false }
     $tcp = $null
     try {
@@ -354,730 +1313,1570 @@ function Test-LoopbackPort([int]$Port, [int]$TimeoutMs = 600) {
     finally { if ($tcp) { try { $tcp.Close() } catch { } } }
 }
 
-function Find-LiveDevToolsEndpoint([string]$UserDataDir, [string]$CmdLine) {
-    if ($UserDataDir) {
-        $dap = Join-Path $UserDataDir 'DevToolsActivePort'
+function Resolve-CdpPortEndpoint([int]$Port, [string]$Source) {
+    if (-not (Test-LoopbackPort $Port 600)) { return $null }
+    try {
+        $v = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/json/version" -TimeoutSec 2
+        if ($v -and $v.webSocketDebuggerUrl) {
+            return @{ WsUrl = [string]$v.webSocketDebuggerUrl; Port = $Port; Owned = $false; Proc = $null; Source = $Source }
+        }
+    } catch { }
+    # Chromium 144+ chrome://inspect/#remote-debugging returns 404 on /json/version and uses /devtools/browser
+    return @{ WsUrl = "ws://127.0.0.1:$Port/devtools/browser"; Port = $Port; Owned = $false; Proc = $null; Source = $Source }
+}
+
+function Find-LiveDevToolsEndpoint([string]$UdDir, [string]$CmdLine) {
+    if ($DebugPort -gt 0) {
+        $ep = Resolve-CdpPortEndpoint $DebugPort 'param'
+        if ($ep) { return $ep }
+    }
+    if ($UdDir) {
+        $dap = Join-Path $UdDir 'DevToolsActivePort'
         if (Test-Path -LiteralPath $dap -PathType Leaf) {
-            $dapLines = @(Get-Content -LiteralPath $dap -ErrorAction SilentlyContinue)
-            if ($dapLines.Count -ge 2 -and $dapLines[0] -match '^(\d+)$') {
+            $lines = @(Get-Content -LiteralPath $dap -ErrorAction SilentlyContinue)
+            if ($lines.Count -ge 2 -and $lines[0].Trim() -match '^(\d+)$') {
                 $p = [int]$Matches[1]
-                $path = $dapLines[1].Trim()
-                if ($path -and (Test-LoopbackPort $p)) {
-                    return @{ WsUrl = "ws://127.0.0.1:$p$path"; Port = $p; Owned = $false; Proc = $null }
+                $wsPath = $lines[1].Trim()
+                if ($wsPath.StartsWith('/') -and (Test-LoopbackPort $p 600)) {
+                    return @{ WsUrl = "ws://127.0.0.1:$p$wsPath"; Port = $p; Owned = $false; Proc = $null; Source = 'DevToolsActivePort' }
                 }
             }
         }
     }
-    if ($CmdLine -and $CmdLine -match '--remote-debugging-port=(\d+)') {
-        $p = [int]$Matches[1]
-        if (Test-LoopbackPort $p) {
+    $rp = Get-CmdSwitch $CmdLine 'remote-debugging-port'
+    if ($rp -and $rp -match '^(\d+)$' -and [int]$Matches[1] -gt 0) {
+        return (Resolve-CdpPortEndpoint ([int]$Matches[1]) 'cmdline')
+    }
+    return $null
+}
+
+function Start-TempDevToolsBrowser($B, [string]$UdDir, $Ubo) {
+    $port = 0
+    foreach ($cand in 9333..9360) {
+        if (-not (Test-LoopbackPort $cand 120)) { $port = $cand; break }
+    }
+    if ($port -eq 0) { return $null }
+    $al = New-Object System.Collections.Generic.List[string]
+    $al.Add('--headless=new')
+    $al.Add('--remote-debugging-address=127.0.0.1')
+    $al.Add("--remote-debugging-port=$port")
+    $al.Add('"--user-data-dir=' + $UdDir + '"')
+    if ($Ubo -and $Ubo.Profile -and -not $Ubo.IsFlatProfile) {
+        $al.Add('"--profile-directory=' + $Ubo.Profile + '"')
+    }
+    foreach ($f in @('--no-first-run','--no-default-browser-check','--no-service-autorun','--disable-background-mode','--disable-session-crashed-bubble','about:blank')) {
+        $al.Add($f)
+    }
+    $proc = $null
+    try { $proc = Start-Process -FilePath $B.Exe -ArgumentList ($al -join ' ') -PassThru }
+    catch { return $null }
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $deadline) {
+        if ($proc.HasExited) { break }
+        if (Test-LoopbackPort $port 200) {
             try {
-                $ver = Invoke-RestMethod "http://127.0.0.1:$p/json/version" -TimeoutSec 3
-                if ($ver -and $ver.webSocketDebuggerUrl) {
-                    return @{ WsUrl = [string]$ver.webSocketDebuggerUrl; Port = $p; Owned = $false; Proc = $null }
+                $v = Invoke-RestMethod -Uri "http://127.0.0.1:$port/json/version" -TimeoutSec 2
+                if ($v -and $v.webSocketDebuggerUrl) {
+                    return @{ WsUrl = [string]$v.webSocketDebuggerUrl; Port = $port; Owned = $true; Proc = $proc; Source = 'headless-cdp' }
                 }
             } catch { }
         }
+        Start-Sleep -Milliseconds 250
+    }
+    # Close only the temporary instance we just launched (e.g. if default-profile CDP was ignored)
+    if ($proc -and -not $proc.HasExited) {
+        try { $proc.Kill(); $proc.WaitForExit(4000) | Out-Null } catch { }
     }
     return $null
 }
 
-function Start-TempDevToolsBrowser($BrowserObj, [string]$UserDataDir, [string]$StartUrl) {
-    $port = 0
-    foreach ($candidate in 9333..9348) {
-        if (-not (Test-LoopbackPort $candidate 150)) { $port = $candidate; break }
-    }
-    if ($port -eq 0) { return $null }
-    $crArgs = @(('--user-data-dir="' + $UserDataDir + '"'), "--remote-debugging-port=$port", '--no-first-run', '--no-default-browser-check', '--disable-session-crashed-bubble', '--hide-crash-restore-bubble', $StartUrl)
-    $proc = $null
-    try { $proc = Start-Process -FilePath $BrowserObj.Exe -ArgumentList $crArgs -PassThru } catch { return $null }
-    $deadline = (Get-Date).AddSeconds(40)
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Milliseconds 500
-        $ep = Find-LiveDevToolsEndpoint $UserDataDir "--remote-debugging-port=$port"
-        if ($ep) { $ep.Owned = $true; $ep.Proc = $proc; return $ep }
-        if ($proc.HasExited) { return $null }
-    }
-    try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
-    return $null
-}
-
-function Send-CdpFrame($Ws, [string]$Json) {
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Json)
-    $seg = New-Object System.ArraySegment[byte] -ArgumentList @(,$bytes)
-    [void]$Ws.SendAsync($seg, [System.Net.WebSockets.WebSocketMessageType]::Text, $true, [System.Threading.CancellationToken]::None).GetAwaiter().GetResult()
-}
-
-function Receive-CdpFrame($Ws, [int]$SliceTimeoutMs = 8000) {
-    $buf = New-Object byte[] 262144
-    $ms = New-Object System.IO.MemoryStream
-    while ($true) {
-        $cts = New-Object System.Threading.CancellationTokenSource($SliceTimeoutMs)
-        $seg = New-Object System.ArraySegment[byte] -ArgumentList @(,$buf)
-        $res = $null
-        try { $res = $Ws.ReceiveAsync($seg, $cts.Token).GetAwaiter().GetResult() } catch { return $null }
-        if ($res.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Close) { return $null }
-        $ms.Write($buf, 0, $res.Count)
-        if ($res.EndOfMessage) { return [System.Text.Encoding]::UTF8.GetString($ms.ToArray()) }
-    }
-}
-
-function Invoke-Cdp($Ws, [string]$Method, $Params = $null, [string]$SessionId = '', [int]$TimeoutMs = 45000) {
-    $script:CdpSeq++
-    $id = $script:CdpSeq
-    $obj = [ordered]@{ id = $id; method = $Method }
-    if ($null -ne $Params) { $obj.params = $Params }
-    if ($SessionId) { $obj.sessionId = $SessionId }
-    Send-CdpFrame $Ws ([string]($obj | ConvertTo-Json -Depth 20 -Compress))
-    $end = (Get-Date).AddMilliseconds($TimeoutMs)
-    while ((Get-Date) -lt $end) {
-        $raw = Receive-CdpFrame $Ws
-        if ($null -eq $raw) { return $null }
-        try { $msg = $raw | ConvertFrom-Json } catch { continue }
-        if ($msg.id -eq $id) { return $msg }
-    }
-    return $null
-}
-
-function Connect-CdpBrowser($Endpoint) {
-    try { [void][System.Reflection.Assembly]::LoadWithPartialName('System.Net.WebSockets.Client') } catch { }
+function Connect-CdpBrowser($Ep, [string]$Label) {
     $ws = New-Object System.Net.WebSockets.ClientWebSocket
-    $cts = New-Object System.Threading.CancellationTokenSource(12000)
-    [void]$ws.ConnectAsync([Uri]$Endpoint.WsUrl, $cts.Token).GetAwaiter().GetResult()
-    return $ws
+    $timeoutSec = if ($Ep.Owned) { 6 } elseif ($Ep.Source -eq 'DevToolsActivePort') { 12 } else { 6 }
+    $cts = New-Object System.Threading.CancellationTokenSource ($timeoutSec * 1000)
+    try {
+        $task = $ws.ConnectAsync([Uri]$Ep.WsUrl, $cts.Token)
+        if (-not $Ep.Owned -and -not $task.Wait(1500)) {
+            Write-Tag 'WAIT' ("{0}: approve the remote-debugging prompt in the browser (up to {1}s)..." -f $Label, $timeoutSec) 'Cyan'
+        }
+        $task.GetAwaiter().GetResult() | Out-Null
+        return $ws
+    } catch {
+        try { $ws.Dispose() } catch { }
+        throw
+    } finally { $cts.Dispose() }
 }
 
-function Open-CdpPageSession($Ws, [string]$Url) {
-    $ct = Invoke-Cdp $Ws 'Target.createTarget' @{ url = $Url; background = $true } '' 15000
-    $tid = if ($ct -and $ct.result -and $ct.result.targetId) { [string]$ct.result.targetId } else { $null }
-    if (-not $tid) {
-        $gt = Invoke-Cdp $Ws 'Target.getTargets' $null '' 10000
-        if ($gt -and $gt.result -and $gt.result.targetInfos) {
-            $hit = @($gt.result.targetInfos) | Where-Object { $_.type -eq 'page' -and ([string]$_.url) -like "$Url*" } | Select-Object -First 1
-            if ($hit) { $tid = [string]$hit.targetId }
+function Receive-CdpMessage($Ws, [int]$TimeoutMs) {
+    $buf = New-Object byte[] 65536
+    $seg = [System.ArraySegment[byte]]::new($buf, 0, $buf.Length)
+    $ms  = New-Object IO.MemoryStream
+    $cts = New-Object System.Threading.CancellationTokenSource $TimeoutMs
+    try {
+        while ($true) {
+            $res = $Ws.ReceiveAsync($seg, $cts.Token).GetAwaiter().GetResult()
+            if ($res.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Close) { return $null }
+            if ($res.Count -gt 0) { $ms.Write($buf, 0, $res.Count) }
+            if ($res.EndOfMessage) { break }
+        }
+        return ([Text.Encoding]::UTF8.GetString($ms.ToArray()) | ConvertFrom-Json)
+    } finally {
+        $ms.Dispose()
+        $cts.Dispose()
+    }
+}
+
+function Invoke-Cdp($Ws, [string]$Method, [hashtable]$Params, [string]$SessionId, [int]$TimeoutSec = 10) {
+    $id = ++$script:CdpSeq
+    $payload = [ordered]@{ id = $id; method = $Method }
+    if ($Params)    { $payload.params = $Params }
+    if ($SessionId) { $payload.sessionId = $SessionId }
+    $bytes = $Utf8NoBom.GetBytes(($payload | ConvertTo-Json -Depth 10 -Compress))
+    $seg   = [System.ArraySegment[byte]]::new($bytes, 0, $bytes.Length)
+    $scts  = New-Object System.Threading.CancellationTokenSource 5000
+    try {
+        $Ws.SendAsync($seg, [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $scts.Token).GetAwaiter().GetResult() | Out-Null
+    } finally { $scts.Dispose() }
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $rem = [math]::Max(300, [int]($deadline - (Get-Date)).TotalMilliseconds)
+        $msg = Receive-CdpMessage $Ws $rem
+        if (-not $msg) { throw 'CDP socket closed' }
+        if ($msg.PSObject.Properties['id'] -and [int]$msg.id -eq $id) {
+            if ($msg.PSObject.Properties['error'] -and $msg.error) {
+                throw ("CDP {0}: {1}" -f $Method, $msg.error.message)
+            }
+            return $msg.result
+        }
+        if ($SessionId -and $msg.method -eq 'Target.detachedFromTarget' -and $msg.params -and [string]$msg.params.sessionId -eq $SessionId) {
+            throw 'CDP target detached'
+        }
+        if ($SessionId -and $msg.method -eq 'Inspector.detached' -and [string]$msg.sessionId -eq $SessionId) {
+            throw 'CDP inspector detached'
         }
     }
-    if (-not $tid) { return $null }
-    $att = Invoke-Cdp $Ws 'Target.attachToTarget' @{ targetId = $tid; flatten = $true } '' 15000
-    $sid = if ($att -and $att.result -and $att.result.sessionId) { [string]$att.result.sessionId } else { $null }
-    if (-not $sid) { try { [void](Invoke-Cdp $Ws 'Target.closeTarget' @{ targetId = $tid } '' 5000) } catch { }; return $null }
-    Start-Sleep -Milliseconds 900
-    return @{ TargetId = $tid; SessionId = $sid }
+    throw "CDP timeout on $Method"
 }
 
-function Close-CdpPageSession($Ws, $Tab) {
-    if (-not $Tab) { return }
-    try { [void](Invoke-Cdp $Ws 'Target.closeTarget' @{ targetId = $Tab.TargetId } '' 5000) } catch { }
-}
-
-function Close-CdpEndpoint($Ws, $Endpoint) {
-    if ($Endpoint -and $Endpoint.Owned -and $Ws) {
-        try { [void](Invoke-Cdp $Ws 'Browser.close' $null '' 8000) } catch { }
+function Invoke-CdpEval($Ws, [string]$SessionId, [string]$Expr, [bool]$Await = $false, [int]$TimeoutSec = 8) {
+    $r = Invoke-Cdp $Ws 'Runtime.evaluate' @{ expression = $Expr; returnByValue = $true; awaitPromise = $Await } $SessionId $TimeoutSec
+    if ($r -and $r.PSObject.Properties['exceptionDetails'] -and $r.exceptionDetails) {
+        throw ("JS error: {0}" -f $r.exceptionDetails.text)
     }
-    if ($Ws) { try { $Ws.Dispose() } catch { } }
-    if ($Endpoint -and $Endpoint.Owned -and $Endpoint.Proc) {
-        try { Wait-Process -Id $Endpoint.Proc.Id -Timeout 12 -ErrorAction Stop } catch { try { Stop-Process -Id $Endpoint.Proc.Id -Force -ErrorAction SilentlyContinue } catch { } }
-    }
+    if ($r -and $r.result) { return $r.result.value }
+    return $null
 }
 
-function Invoke-CdpUpdate($Ws, [string]$UboExtId, [bool]$IsUnpacked) {
-    $tab = Open-CdpPageSession $Ws "chrome-extension://$UboExtId/settings.html"
-    if (-not $tab) { return 'fail:open-tab' }
-    try {
-        if ($IsUnpacked) {
-            [void](Invoke-Cdp $Ws 'Runtime.evaluate' @{ expression = 'setTimeout(() => chrome.runtime.reload(), 50); "reloading"'; returnByValue = $true } $tab.SessionId 10000)
-            Start-Sleep -Seconds 2
-            return 'updated'
+function Close-CdpEndpoint($Ws, $Ep) {
+    if ($Ws) {
+        if ($Ep -and $Ep.Owned -and $Ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+            Start-Sleep -Milliseconds 600
+            try { $null = Invoke-Cdp $Ws 'Browser.close' $null $null 4 } catch { }
         }
-        $updJs = @'
-(async () => {
-  if (!chrome || !chrome.runtime || !chrome.runtime.requestUpdateCheck) return 'unsupported';
-  const res = await new Promise((resolve) => {
-    let done = false;
-    const fin = (s, d) => { if (!done) { done = true; resolve(typeof s === 'string' ? { status: s, version: d && d.version } : (s || {})); } };
-    try {
-      const p = chrome.runtime.requestUpdateCheck(fin);
-      if (p && typeof p.then === 'function') p.then(fin, () => fin('error'));
-    } catch { fin('error'); }
-    setTimeout(() => fin('timeout'), 20000);
-  });
-  if (res.status === 'update_available') {
-    setTimeout(() => chrome.runtime.reload(), 80);
-    return 'updated';
-  }
-  return 'status:' + (res.status || 'unknown');
-})()
-'@
-        $r = Invoke-Cdp $Ws 'Runtime.evaluate' @{ expression = $updJs; awaitPromise = $true; returnByValue = $true } $tab.SessionId 30000
-        $v = if ($r -and $r.result -and $r.result.result) { [string]$r.result.result.value } else { 'fail:eval' }
-        if ($v -eq 'updated') { Start-Sleep -Seconds 3 }
-        return $v
-    } finally { Close-CdpPageSession $Ws $tab }
+        try {
+            if ($Ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+                $cts = New-Object System.Threading.CancellationTokenSource 1500
+                try { $Ws.CloseOutputAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, '', $cts.Token).GetAwaiter().GetResult() | Out-Null }
+                finally { $cts.Dispose() }
+            }
+        } catch { }
+        try { $Ws.Dispose() } catch { }
+    }
+    if ($Ep -and $Ep.Owned -and $Ep.Proc) {
+        try {
+            if (-not $Ep.Proc.WaitForExit(6000)) {
+                $Ep.Proc.Kill()
+                $Ep.Proc.WaitForExit(3000) | Out-Null
+            }
+        } catch { }
+    }
 }
 
-function Invoke-CdpRestoreOnWs($Ws, [string]$BackupFile, [string]$UboExtId) {
-    $settingsUrl = "chrome-extension://$UboExtId/settings.html"
-    $tab = Open-CdpPageSession $Ws $settingsUrl
-    if (-not $tab) { return 'fail:open-tab' }
-    $backupText = [System.IO.File]::ReadAllText($BackupFile, $Utf8NoBom)
-    $backupJs = ConvertTo-Json ([string]$backupText)
-    $expectAdv = $null
-    try { $expectAdv = ($backupText | ConvertFrom-Json).userSettings.advancedUserEnabled } catch { }
-    $expectJs = if ($null -eq $expectAdv) { 'null' } elseif ($expectAdv) { 'true' } else { 'false' }
-    $restoreJs = (@'
-(async () => {
-  for (let i = 0; i < 30 && !(globalThis.vAPI && vAPI.messaging); i++) await new Promise(r => setTimeout(r, 200));
-  if (!(globalThis.vAPI && vAPI.messaging)) return 'fail:no-vapi';
-  const userData = JSON.parse(__BACKUP__);
-  const sendMsg = (msg) => new Promise((resolve) => {
-    let settled = false;
-    const done = (r) => { if (!settled) { settled = true; resolve(r); } };
+function Invoke-CdpReloadExtension($Ws, [string]$UboId) {
     try {
-      const r = vAPI.messaging.send('dashboard', msg, done);
-      if (r && typeof r.then === 'function') r.then(done, (e) => done('error:' + String(e)));
-    } catch (e) { done('error:' + String(e)); }
-    setTimeout(() => done('sent'), 10000);
-  });
-  const r1 = await sendMsg({ what: 'restoreUserData', userData, file: 'uBO_Recommend_Settings.txt' });
-  if (typeof r1 === 'string' && r1.indexOf('error:') === 0) return 'fail:' + r1;
-  return 'sent';
-})()
-'@).Replace('__BACKUP__', $backupJs)
-    $r = Invoke-Cdp $Ws 'Runtime.evaluate' @{ expression = $restoreJs; awaitPromise = $true; returnByValue = $true } $tab.SessionId 25000
-    $val = if ($r -and $r.result -and $r.result.result) { [string]$r.result.result.value } else { 'sent' }
+        $tg = Invoke-Cdp $Ws 'Target.getTargets' $null $null 5
+        $hit = @($tg.targetInfos | Where-Object { [string]$_.url -like "chrome-extension://$UboId/*" } | Select-Object -First 1)
+        if ($hit.Count -eq 0) { return $false }
+        $sid = [string](Invoke-Cdp $Ws 'Target.attachToTarget' @{ targetId = [string]$hit[0].targetId; flatten = $true } $null 5).sessionId
+        $null = Invoke-CdpEval $Ws $sid "setTimeout(function(){ self.chrome.runtime.reload(); }, 30); 'ok'" $false 5
+        Start-Sleep -Milliseconds 1500
+        return $true
+    } catch { return $false }
+}
 
-    if ($val -like 'fail:*') {
-        # Fallback: drive #restoreFilePicker inside settings.html with confirm() auto-accepted
-        [void](Invoke-Cdp $Ws 'Runtime.evaluate' @{ expression = 'window.confirm = () => true; window.alert = () => {}; "ok"'; returnByValue = $true } $tab.SessionId 5000)
-        $doc = Invoke-Cdp $Ws 'DOM.getDocument' @{ depth = -1 } $tab.SessionId 15000
-        if ($doc -and $doc.result) {
-            $q = Invoke-Cdp $Ws 'DOM.querySelector' @{ nodeId = $doc.result.root.nodeId; selector = '#restoreFilePicker' } $tab.SessionId 10000
-            if ($q -and $q.result -and $q.result.nodeId -gt 0) {
-                [void](Invoke-Cdp $Ws 'DOM.setFileInputFiles' @{ nodeId = $q.result.nodeId; files = @($BackupFile) } $tab.SessionId 10000)
-                [void](Invoke-Cdp $Ws 'Runtime.evaluate' @{ expression = 'document.querySelector("#restoreFilePicker")?.dispatchEvent(new Event("change",{bubbles:true})); "ok"'; returnByValue = $true } $tab.SessionId 10000)
-                $val = 'sent'
+function Invoke-CdpRestore($Ws, [string]$UboId, [string]$SettingsCompact, [string]$BackupLeaf, [bool]$EnableCloud, [string]$ProfilePath) {
+    $url = "chrome-extension://$UboId/settings.html"
+    $created = New-Object System.Collections.Generic.List[string]
+    $readExpr = "Promise.race([new Promise(function(r){ self.chrome.storage.local.get(['lastRestoreFile','lastRestoreTime','cloudStorageEnabled'], function(v){ r(v ? JSON.stringify({ f: v.lastRestoreFile || '', t: Number(v.lastRestoreTime || 0), c: Boolean(v.cloudStorageEnabled) }) : ''); }); }), new Promise(function(r){ setTimeout(function(){ r(''); }, 2000); })])"
+    try {
+        # Give freshly started headless instances a moment to register uBO's background page
+        $bgWait = (Get-Date).AddSeconds(4)
+        while ((Get-Date) -lt $bgWait) {
+            try {
+                $tg = Invoke-Cdp $Ws 'Target.getTargets' $null $null 5
+                if (@($tg.targetInfos | Where-Object { [string]$_.url -like "chrome-extension://$UboId/*" }).Count -gt 0) { break }
+            } catch { break }
+            Start-Sleep -Milliseconds 300
+        }
+
+        $ct = $null
+        try { $ct = Invoke-Cdp $Ws 'Target.createTarget' @{ url = $url; background = $true } $null 8 }
+        catch { $ct = Invoke-Cdp $Ws 'Target.createTarget' @{ url = $url } $null 8 }
+        $tid = [string]$ct.targetId
+        if (-not $tid) { throw 'could not open settings.html target' }
+        $created.Add($tid)
+        $sid = [string](Invoke-Cdp $Ws 'Target.attachToTarget' @{ targetId = $tid; flatten = $true } $null 8).sessionId
+
+        $readyExpr = "Boolean(document.readyState === 'complete' && typeof self.chrome === 'object' && self.chrome.storage && ((typeof self.vAPI === 'object' && self.vAPI.messaging && typeof self.vAPI.messaging.send === 'function') || document.querySelector('#restoreFilePicker')))"
+        $ready = $false
+        $rdEnd = (Get-Date).AddSeconds(8)
+        while ((Get-Date) -lt $rdEnd) {
+            try { if (Invoke-CdpEval $Ws $sid $readyExpr $false 5) { $ready = $true; break } } catch { }
+            if ($Ws.State -ne [System.Net.WebSockets.WebSocketState]::Open) { throw 'CDP socket aborted' }
+            Start-Sleep -Milliseconds 300
+        }
+        if (-not $ready) { throw 'uBO settings.html did not finish loading' }
+
+        # Wait until uBO background messaging responds and read prior lastRestoreTime
+        $pingExpr = "Promise.race([(typeof self.vAPI === 'object' && self.vAPI.messaging ? self.vAPI.messaging.send('dashboard', { what: 'getLocalData' }).then(function(x){ return Boolean(x); }, function(){ return false; }) : Promise.resolve(true)), new Promise(function(r){ setTimeout(function(){ r(false); }, 1500); })])"
+        $pgEnd = (Get-Date).AddSeconds(4)
+        while ((Get-Date) -lt $pgEnd) {
+            try { if (Invoke-CdpEval $Ws $sid $pingExpr $true 5) { break } } catch { }
+            Start-Sleep -Milliseconds 300
+        }
+        $prevTime = [int64]0
+        try {
+            $prevRaw = [string](Invoke-CdpEval $Ws $sid $readExpr $true 5)
+            if ($prevRaw) { $prevTime = [int64](($prevRaw | ConvertFrom-Json).t) }
+        } catch { }
+
+        $b64 = [Convert]::ToBase64String($Utf8NoBom.GetBytes($SettingsCompact))
+        $safeLeaf = $BackupLeaf.Replace('\','\\').Replace("'","\'")
+        $vapiExpr = "(function(){ var arr = Uint8Array.from(atob('$b64'), function(c){ return c.charCodeAt(0); }); var ud = JSON.parse(new TextDecoder('utf-8').decode(arr)); if (typeof self.vAPI === 'object' && self.vAPI.messaging && typeof self.vAPI.messaging.send === 'function') { setTimeout(function(){ self.vAPI.messaging.send('dashboard', { what: 'restoreUserData', userData: ud, file: '$safeLeaf' }); }, 20); return 'vapi'; } return 'none'; })()"
+        $pickExpr = "(function(){ var inp = document.querySelector('#restoreFilePicker'); if (!inp) return 'none'; var arr = Uint8Array.from(atob('$b64'), function(c){ return c.charCodeAt(0); }); window.confirm = function(){ return true; }; window.alert = function(){}; var dt = new DataTransfer(); dt.items.add(new File([arr], '$safeLeaf', { type: 'text/plain' })); inp.files = dt.files; setTimeout(function(){ inp.dispatchEvent(new Event('change', { bubbles: true })); }, 20); return 'picker'; })()"
+
+        $startMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $mode = [string](Invoke-CdpEval $Ws $sid $vapiExpr $false 8)
+        $triedPicker = $false
+        if ($mode -ne 'vapi') {
+            $mode = [string](Invoke-CdpEval $Ws $sid $pickExpr $false 8)
+            $triedPicker = $true
+            if ($mode -ne 'picker') { throw 'no restore hook found in settings.html' }
+        }
+
+        # uBO restores storage then reloads only itself (vAPI.app.restart), closing settings.html.
+        Start-Sleep -Milliseconds 900
+        $vStart = Get-Date
+        $vEnd   = $vStart.AddSeconds(10)
+        $verTid = $null
+        while ((Get-Date) -lt $vEnd) {
+            if ($Ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+                try {
+                    $tg = Invoke-Cdp $Ws 'Target.getTargets' $null $null 5
+                    $bg = @($tg.targetInfos | Where-Object { [string]$_.url -eq "chrome-extension://$UboId/background.html" } | Select-Object -First 1)
+                    $checkTid = $null; $isBg = $false
+                    if ($bg.Count -gt 0) {
+                        $checkTid = [string]$bg[0].targetId; $isBg = $true
+                    } elseif (((Get-Date) - $vStart).TotalSeconds -ge 2.5) {
+                        if (-not $verTid) {
+                            $vt = $null
+                            try { $vt = Invoke-Cdp $Ws 'Target.createTarget' @{ url = $url; background = $true } $null 6 }
+                            catch { $vt = Invoke-Cdp $Ws 'Target.createTarget' @{ url = $url } $null 6 }
+                            if ($vt -and $vt.targetId) { $verTid = [string]$vt.targetId; $created.Add($verTid) }
+                        }
+                        $checkTid = $verTid
+                    }
+                    if ($checkTid) {
+                        $vSid = [string](Invoke-Cdp $Ws 'Target.attachToTarget' @{ targetId = $checkTid; flatten = $true } $null 5).sessionId
+                        try {
+                            $raw = [string](Invoke-CdpEval $Ws $vSid $readExpr $true 5)
+                            if ($raw) {
+                                $st = $raw | ConvertFrom-Json
+                                if ($st.f -eq $BackupLeaf -and [int64]$st.t -gt $prevTime -and [int64]$st.t -ge ($startMs - 5000)) {
+                                    if ($EnableCloud -and -not [bool]$st.c) {
+                                        try { $null = Invoke-CdpEval $Ws $vSid "new Promise(function(r){ self.chrome.storage.local.set({ cloudStorageEnabled: true }, function(){ r(true); }); })" $true 5 } catch { }
+                                    }
+                                    return $true
+                                }
+                            }
+                        } finally {
+                            if ($isBg) { try { $null = Invoke-Cdp $Ws 'Target.detachFromTarget' @{ sessionId = $vSid } $null 3 } catch { } }
+                        }
+                    }
+                } catch { }
+                if (-not $triedPicker -and ((Get-Date) - $vStart).TotalSeconds -ge 4) {
+                    $triedPicker = $true
+                    try { $null = Invoke-CdpEval $Ws $sid $pickExpr $false 5 } catch { }
+                }
+            }
+            if (Test-UboRestoreInLevelDb $ProfilePath $UboId $startMs $BackupLeaf) { return $true }
+            Start-Sleep -Milliseconds 400
+        }
+        return $false
+    } finally {
+        if ($Ws -and $Ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+            foreach ($cid in $created) {
+                try { $null = Invoke-Cdp $Ws 'Target.closeTarget' @{ targetId = $cid } $null 3 } catch { }
             }
         }
     }
-    Close-CdpPageSession $Ws $tab
-    if ($val -ne 'sent') { return $val }
-
-    # restoreUserData restarts uBO inside the browser; wait briefly, then verify on a fresh background tab
-    Start-Sleep -Seconds 3
-    $vTab = Open-CdpPageSession $Ws $settingsUrl
-    if (-not $vTab) { return 'ok' }
-    try {
-        $verifyJs = (@'
-(async () => {
-  const expectAdv = __EXPECTADV__;
-  for (let i = 0; i < 30 && !(globalThis.vAPI && vAPI.messaging); i++) await new Promise(r => setTimeout(r, 200));
-  if (!(globalThis.vAPI && vAPI.messaging)) return 'fail:no-vapi';
-  const chk = await vAPI.messaging.send('dashboard', { what: 'userSettings' });
-  if (!chk || typeof chk !== 'object') return 'fail:verify-unavailable';
-  if (expectAdv !== null && chk.advancedUserEnabled !== expectAdv) return 'fail:verify-mismatch';
-  try { await vAPI.messaging.send('dashboard', { what: 'forceUpdateAssets' }); } catch { }
-  return 'ok';
-})()
-'@).Replace('__EXPECTADV__', $expectJs)
-        $vr = Invoke-Cdp $Ws 'Runtime.evaluate' @{ expression = $verifyJs; awaitPromise = $true; returnByValue = $true } $vTab.SessionId 30000
-        $vv = if ($vr -and $vr.result -and $vr.result.result) { [string]$vr.result.result.value } else { 'fail:verify-eval' }
-        return $vv
-    } finally { Close-CdpPageSession $Ws $vTab }
 }
 
-function Sync-UnpackedDir([string]$SourceDir, [string]$DestDir) {
-    if (-not (Test-Path -LiteralPath (Join-Path $SourceDir 'manifest.json'))) { throw "Missing manifest.json in $SourceDir" }
-    if ($SourceDir.TrimEnd('\','/') -ieq $DestDir.TrimEnd('\','/')) { return }
-    Get-ChildItem -LiteralPath $DestDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $SourceDir '*') -Destination $DestDir -Recurse -Force
+function Get-CrxConfirmLabels {
+    # Browser UI strings (kept ASCII with char codes for non-Latin locales).
+    $exact = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $short = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($s in @(
+        'Add extension', 'Add extension.', 'Add extension...',
+        'Ajouter l''extension', 'Agregar extension', 'Aggiungi estensione',
+        'Adicionar extensao', 'Extensie toevoegen', 'Dodaj rozszerzenie',
+        'Uzantiyi ekle', 'Erweiterung hinzufuegen'
+    )) { [void]$exact.Add((ConvertTo-UiLabel $s)) }
+    foreach ($s in @('Add', 'Ajouter', 'Agregar', 'Aggiungi', 'Adicionar', 'Dodaj', 'Ekle', 'OK')) {
+        [void]$short.Add((ConvertTo-UiLabel $s))
+    }
+    # Russian: Add extension / Add (char codes)
+    [void]$exact.Add((ConvertTo-UiLabel (([string][char]0x0414)+[char]0x043E+[char]0x0431+[char]0x0430+[char]0x0432+[char]0x0438+[char]0x0442+[char]0x044C+' '+[char]0x0440+[char]0x0430+[char]0x0441+[char]0x0448+[char]0x0438+[char]0x0440+[char]0x0435+[char]0x043D+[char]0x0438+[char]0x0435)))
+    [void]$short.Add((ConvertTo-UiLabel (([string][char]0x0414)+[char]0x043E+[char]0x0431+[char]0x0430+[char]0x0432+[char]0x0438+[char]0x0442+[char]0x044C)))
+    # Chinese: Add extension / Add (char codes)
+    [void]$exact.Add((ConvertTo-UiLabel (([string][char]0x6DFB)+[char]0x52A0+[char]0x6269+[char]0x5C55+[char]0x7A0B+[char]0x5E8F)))
+    [void]$short.Add((ConvertTo-UiLabel (([string][char]0x6DFB)+[char]0x52A0)))
+    # Japanese / Korean: Add extension (char codes)
+    [void]$exact.Add((ConvertTo-UiLabel (([string][char]0x62E1)+[char]0x5F35+[char]0x6A5F+[char]0x80FD+[char]0x3092+[char]0x8FFD+[char]0x52A0)))
+    [void]$exact.Add((ConvertTo-UiLabel (([string][char]0xD655)+[char]0xC7A5+[char]0x20+[char]0xD504+[char]0xB85C+[char]0xADDC+[char]0xB7A8+[char]0x20+[char]0xCD94+[char]0xAC00)))
+    return @{ Exact = $exact; Short = $short }
 }
 
-# ------------------------------------------------------------------------------
-# Newest published release (InstallWinget.ps1 pattern: $releases[0]).
-# The REST API is rate-limited per IP, so rate-limit-free public GitHub endpoints
-# are used as fallbacks: releases.atom -> /releases HTML -> /releases/latest.
-# ------------------------------------------------------------------------------
-$ApiHeaders = @{ 'User-Agent' = $UserAgent; 'Accept' = 'application/vnd.github+json' }
-if (-not $Token -and $env:GH_TOKEN) { $Token = $env:GH_TOKEN }
-if ($Token) { $ApiHeaders['Authorization'] = "Bearer $Token" }
+function Open-CrxWithAutoConfirm($B, [string]$CrxPath, [int]$Seconds, $PrevUbo = $null, [DateTime]$SinceUtc = [DateTime]::UtcNow, [bool]$AllowSameIfNewer = $false, [bool]$AllowSame = $false) {
+    # Opens a signed CRX and, when -NoConfirm is active, invokes the browser's own
+    # "Add extension" button over UI Automation. Exits early if the extension installs
+    # while polling (e.g. user clicked manually). Never touches browser processes.
+    $beforeWins = New-Object 'System.Collections.Generic.HashSet[int64]'
+    $hasUia = (-not $RequireConfirm) -and $NoConfirm -and (-not $NoUiAutomation) -and [Environment]::UserInteractive
+    if ($hasUia) {
+        try {
+            Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase -ErrorAction Stop
+            Initialize-UboWin32
+            foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
+                [void]$beforeWins.Add($h.ToInt64())
+            }
+        } catch { $hasUia = $false }
+    }
+    Start-BrowserWithArg $B @(('"{0}"' -f $CrxPath))
+    if (-not $hasUia) { return @{ Clicked = $false; Method = 'user'; Ubo = $null } }
 
-$RepoRoot = 'https://github.com/gorhill/uBlock'
-$ReleaseTag = $null
-$ReleaseTags = @()
-$AssetUrls = @{}
-$FeedContent = @()
-$ReleaseSource = ''
+    $AE      = [System.Windows.Automation.AutomationElement]
+    $TS      = [System.Windows.Automation.TreeScope]
+    $CT      = [System.Windows.Automation.ControlType]
+    $btnCond = New-Object System.Windows.Automation.PropertyCondition ($AE::ControlTypeProperty, $CT::Button)
+    $invPat  = [System.Windows.Automation.InvokePattern]::Pattern
+    $labels  = Get-CrxConfirmLabels
+    $end     = (Get-Date).AddSeconds([math]::Max(3, [math]::Min(10, $Seconds)))
+    $tick    = 0
 
-function Add-FeedAssets([string]$Text) {
-    if ([string]::IsNullOrWhiteSpace($Text)) { return }
-    foreach ($m in [regex]::Matches($Text, 'https://github\.com/gorhill/uBlock/releases/download/[^"''<>\s\\]+')) {
-        $u = $m.Value -replace '&amp;', '&'
-        $n = [System.Uri]::UnescapeDataString(($u -split '/')[-1])
-        if ($n -and -not $AssetUrls.ContainsKey($n)) { $AssetUrls[$n] = $u }
+    while ((Get-Date) -lt $end) {
+        $tick++
+        if ($B.UserDataDir -and ($tick % 2 -eq 0)) {
+            $curUbo = Find-InstalledChromiumUbo $B.UserDataDir $B.ProfileDir
+            if (Test-ChromiumUboMatch $curUbo $PrevUbo $SinceUtc $AllowSameIfNewer $AllowSame) {
+                return @{ Clicked = $false; Method = 'detected'; Ubo = $curUbo }
+            }
+        }
+        $pids = @(Get-ExePids $B.Exe)
+        foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
+            if ($pids -notcontains ([UboWin32]::PidOf($h))) { continue }
+            $isNew = -not $beforeWins.Contains($h.ToInt64())
+            $roots = New-Object System.Collections.Generic.List[IntPtr]
+            [UboWin32]::Nudge($h)
+            foreach ($rw in @([UboWin32]::ChildrenByClass($h, 'Chrome_RenderWidgetHostHWND'))) {
+                [UboWin32]::Nudge($rw); $roots.Add($rw)
+            }
+            $roots.Add($h)
+            foreach ($rh in $roots) {
+                try {
+                    $el = $AE::FromHandle($rh)
+                    if (-not $el) { continue }
+                    foreach ($btn in $el.FindAll($TS::Descendants, $btnCond)) {
+                        $cur = $btn.Current
+                        if (-not $cur.IsEnabled) { continue }
+                        $n = ConvertTo-UiLabel ([string]$cur.Name)
+                        if (-not $n) { continue }
+                        $match = $labels.Exact.Contains($n) -or ($isNew -and $labels.Short.Contains($n))
+                        if (-not $match) { continue }
+                        $ip = $null
+                        try {
+                            if ($btn.TryGetCurrentPattern($invPat, [ref]$ip) -and $ip) { $ip.Invoke() }
+                            else { $btn.SetFocus(); [UboWin32]::TapKey(0x0D) }
+                            return @{ Clicked = $true; Method = 'UIA'; Ubo = $null }
+                        } catch { }
+                    }
+                } catch { }
+            }
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    return @{ Clicked = $false; Method = 'UIA'; Ubo = $null }
+}
+
+function Initialize-UboWin32 {
+    if ('UboWin32' -as [type]) { return }
+    $src = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+public static class UboWin32 {
+    public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X; public int Y; }
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lp);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lp);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hDlg, int id);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT pt);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, StringBuilder sb, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
+    [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode)] static extern IntPtr SendMsgStr(IntPtr hWnd, uint msg, IntPtr wp, string lp);
+    [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode)] static extern IntPtr SendMsgSb(IntPtr hWnd, uint msg, IntPtr wp, StringBuilder lp);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wp, IntPtr lp);
+    [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr hWnd, uint id, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object obj);
+
+    public static string ClassOf(IntPtr h) {
+        StringBuilder sb = new StringBuilder(128);
+        return GetClassName(h, sb, sb.Capacity) != 0 ? sb.ToString() : "";
+    }
+    public static string TitleOf(IntPtr h) {
+        StringBuilder sb = new StringBuilder(512);
+        return GetWindowText(h, sb, sb.Capacity) != 0 ? sb.ToString() : "";
+    }
+    public static void SetText(IntPtr h, string s) { SendMsgStr(h, 0x000C, IntPtr.Zero, s); }
+    public static string TextOf(IntPtr h) {
+        StringBuilder sb = new StringBuilder(1024);
+        SendMsgSb(h, 0x000D, new IntPtr(sb.Capacity), sb);
+        return sb.ToString();
+    }
+    public static int PidOf(IntPtr h) {
+        uint pid;
+        GetWindowThreadProcessId(h, out pid);
+        return (int)pid;
+    }
+    public static void Nudge(IntPtr h) {
+        try {
+            Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+            object o;
+            AccessibleObjectFromWindow(h, 0xFFFFFFFC, ref iid, out o);
+            if (o != null && Marshal.IsComObject(o)) { Marshal.ReleaseComObject(o); }
+        } catch { }
+    }
+    public static IntPtr[] TopByClass(string cls) {
+        IntPtr[] buf = new IntPtr[64];
+        int n = 0;
+        EnumWindows(delegate(IntPtr h, IntPtr lp) {
+            if (IsWindowVisible(h) && ClassOf(h) == cls) {
+                if (n == buf.Length) { IntPtr[] nx = new IntPtr[buf.Length * 2]; Array.Copy(buf, nx, n); buf = nx; }
+                buf[n++] = h;
+            }
+            return true;
+        }, IntPtr.Zero);
+        IntPtr[] res = new IntPtr[n];
+        Array.Copy(buf, res, n);
+        return res;
+    }
+    public static IntPtr[] ChildrenByClass(IntPtr parent, string cls) {
+        IntPtr[] buf = new IntPtr[32];
+        int n = 0;
+        EnumChildWindows(parent, delegate(IntPtr h, IntPtr lp) {
+            if (ClassOf(h) == cls) {
+                if (n == buf.Length) { IntPtr[] nx = new IntPtr[buf.Length * 2]; Array.Copy(buf, nx, n); buf = nx; }
+                buf[n++] = h;
+            }
+            return true;
+        }, IntPtr.Zero);
+        IntPtr[] res = new IntPtr[n];
+        Array.Copy(buf, res, n);
+        return res;
+    }
+    public static IntPtr FindChildEditById(IntPtr parent, int id) {
+        IntPtr found = IntPtr.Zero;
+        EnumChildWindows(parent, delegate(IntPtr h, IntPtr lp) {
+            if (GetDlgCtrlID(h) == id && ClassOf(h) == "Edit") { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static void TapKey(byte vk) {
+        keybd_event(vk, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(25);
+        keybd_event(vk, 0, 2, UIntPtr.Zero);
+    }
+    public static void TapCtrlKey(byte vk) {
+        keybd_event(0x11, 0, 0, UIntPtr.Zero);
+        keybd_event(vk, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(25);
+        keybd_event(vk, 0, 2, UIntPtr.Zero);
+        keybd_event(0x11, 0, 2, UIntPtr.Zero);
+    }
+    public static void ClickAt(int x, int y) {
+        POINT prev;
+        bool hasPrev = GetCursorPos(out prev);
+        SetCursorPos(x, y);
+        Thread.Sleep(30);
+        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(30);
+        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(30);
+        if (hasPrev) { SetCursorPos(prev.X, prev.Y); }
     }
 }
+'@
+    Add-Type -TypeDefinition $src -ErrorAction Stop
+}
 
-function Get-ExpandedAssetMap([string]$Tag) {
-    $map = @{}
+function ConvertTo-UiLabel([string]$Text) {
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    $s = ($Text -replace '\s+', ' ').Trim()
+    $s = $s.TrimEnd('.', [char]0x2026, ' ')
+    return $s.ToLowerInvariant()
+}
+
+function Get-UboLocaleStrings([string]$ExtDir) {
+    $restore = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $other   = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    [void]$restore.Add('restore from file')
+    [void]$other.Add('back up to file')
+    [void]$other.Add('reset to default settings')
+    if ($ExtDir) {
+        $locRoot = Join-Path $ExtDir '_locales'
+        if (Test-Path -LiteralPath $locRoot -PathType Container) {
+            foreach ($ld in @(Get-ChildItem -LiteralPath $locRoot -Directory -ErrorAction SilentlyContinue)) {
+                $mf = Join-Path $ld.FullName 'messages.json'
+                if (-not (Test-Path -LiteralPath $mf -PathType Leaf)) { continue }
+                try {
+                    $raw = Get-Content -LiteralPath $mf -Raw -Encoding UTF8
+                    foreach ($k in @('aboutRestoreDataButton','aboutBackupDataButton','aboutResetDataButton')) {
+                        $m = [regex]::Match($raw, ('"' + $k + '"\s*:\s*\{[^{}]*?"message"\s*:\s*"((?:\\.|[^"\\])*)"'))
+                        if (-not $m.Success) { continue }
+                        $val = try { ('"' + $m.Groups[1].Value + '"') | ConvertFrom-Json } catch { $m.Groups[1].Value }
+                        $n = ConvertTo-UiLabel ([string]$val)
+                        if (-not $n) { continue }
+                        if ($k -eq 'aboutRestoreDataButton') { [void]$restore.Add($n) } else { [void]$other.Add($n) }
+                    }
+                } catch { }
+            }
+        }
+    }
+    return @{ Restore = $restore; Other = $other }
+}
+
+function Invoke-UiaRestore($B, $Ubo, [string]$BackupPath) {
+    if (-not [Environment]::UserInteractive) { return @{ Ok = $false; Reason = 'non-interactive session' } }
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase -ErrorAction Stop
+    Initialize-UboWin32
+    try { [UboWin32]::SetProcessDPIAware() | Out-Null } catch { }
+
+    $AE      = [System.Windows.Automation.AutomationElement]
+    $TS      = [System.Windows.Automation.TreeScope]
+    $CT      = [System.Windows.Automation.ControlType]
+    $btnCond = New-Object System.Windows.Automation.PropertyCondition ($AE::ControlTypeProperty, $CT::Button)
+    $invPat  = [System.Windows.Automation.InvokePattern]::Pattern
+    $valPat  = [System.Windows.Automation.ValuePattern]::Pattern
+    $scrPat  = [System.Windows.Automation.ScrollItemPattern]::Pattern
+
+    $beforePids = @(Get-ExePids $B.Exe)
+    $wasRunning = ($beforePids.Count -gt 0)
+    $beforeWins = New-Object 'System.Collections.Generic.HashSet[int64]'
+    foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
+        if ($beforePids -contains ([UboWin32]::PidOf($h))) { [void]$beforeWins.Add($h.ToInt64()) }
+    }
+    $beforeDlgs = New-Object 'System.Collections.Generic.HashSet[int64]'
+    foreach ($d in [UboWin32]::TopByClass('#32770')) { [void]$beforeDlgs.Add($d.ToInt64()) }
+
+    $url        = "chrome-extension://$($Ubo.Id)/settings.html"
+    $profArg    = if ($Ubo.Profile -and -not $Ubo.IsFlatProfile) { $Ubo.Profile } else { $null }
+    $backupLeaf = Split-Path $BackupPath -Leaf
+    $strings    = Get-UboLocaleStrings $Ubo.ExtDir
+    $beforeSnap = Get-UboStorageSnapshot $Ubo.ProfilePath $B.UserDataDir $Ubo.Id $backupLeaf
+    $startMs    = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+
+    Start-BrowserWithArg $B @('--new-window', ('"{0}"' -f $url)) $profArg
+
+    $targetHwnd = [IntPtr]::Zero; $isNewWin = $false; $newWin = [IntPtr]::Zero; $pids = @()
+    $navTried = $false
+    $wStart = Get-Date; $wEnd = $wStart.AddSeconds(6)
+    while ((Get-Date) -lt $wEnd) {
+        $pids = @(Get-ExePids $B.Exe)
+        $fallbackMatch = [IntPtr]::Zero
+        foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
+            if ($pids -notcontains ([UboWin32]::PidOf($h))) { continue }
+            $isNew = -not $beforeWins.Contains($h.ToInt64())
+            if ($isNew -and $newWin -eq [IntPtr]::Zero) { $newWin = $h }
+            $t = [UboWin32]::TitleOf($h)
+            if ($t -like '*uBlock*Settings*') {
+                if ($isNew) { $targetHwnd = $h; $isNewWin = $true; break }
+                if ($fallbackMatch -eq [IntPtr]::Zero) { $fallbackMatch = $h }
+            }
+        }
+        if ($targetHwnd -ne [IntPtr]::Zero) { break }
+        if ($fallbackMatch -ne [IntPtr]::Zero -and ((Get-Date) - $wStart).TotalSeconds -ge 1.2) {
+            $targetHwnd = $fallbackMatch; $isNewWin = $false; break
+        }
+        # If the browser ignored chrome-extension:// on the CLI, open/use a blank window and navigate its omnibox
+        if (-not $navTried -and ((Get-Date) - $wStart).TotalSeconds -ge 3.0) {
+            if ($newWin -eq [IntPtr]::Zero) {
+                Start-BrowserWithArg $B @('--new-window', 'about:blank') $profArg
+                Start-Sleep -Milliseconds 900
+                $pids = @(Get-ExePids $B.Exe)
+                foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
+                    if (($pids -contains ([UboWin32]::PidOf($h))) -and -not $beforeWins.Contains($h.ToInt64())) { $newWin = $h; break }
+                }
+            }
+            $navTried = $true
+            if ($newWin -ne [IntPtr]::Zero) {
+                try {
+                    [UboWin32]::SetForegroundWindow($newWin) | Out-Null
+                    Start-Sleep -Milliseconds 150
+                    [UboWin32]::TapCtrlKey(0x4C)
+                    Start-Sleep -Milliseconds 200
+                    $fe = $AE::FocusedElement
+                    $vp = $null
+                    if ($fe -and ($pids -contains $fe.Current.ProcessId) -and $fe.TryGetCurrentPattern($valPat, [ref]$vp) -and $vp) {
+                        $vp.SetValue($url)
+                        Start-Sleep -Milliseconds 120
+                        [UboWin32]::TapKey(0x0D)
+                    }
+                } catch { }
+            }
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    if ($targetHwnd -eq [IntPtr]::Zero) {
+        if ($newWin -ne [IntPtr]::Zero) { [UboWin32]::PostMessage($newWin, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }
+        return @{ Ok = $false; Reason = 'settings.html window did not open' }
+    }
+
+    $closeOwned = {
+        if ($isNewWin -and [UboWin32]::IsWindow($targetHwnd)) {
+            [UboWin32]::PostMessage($targetHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        }
+    }
+
+    if ([UboWin32]::IsIconic($targetHwnd)) { [UboWin32]::ShowWindow($targetHwnd, 9) | Out-Null }
+    [UboWin32]::SetForegroundWindow($targetHwnd) | Out-Null
+
+    # Wake Chromium's lazy accessibility tree and locate #import (Restore from file)
+    $importBtn = $null
+    $bStart = Get-Date; $bEnd = $bStart.AddSeconds(7)
+    while ((Get-Date) -lt $bEnd -and -not $importBtn) {
+        [UboWin32]::Nudge($targetHwnd)
+        $rws = @([UboWin32]::ChildrenByClass($targetHwnd, 'Chrome_RenderWidgetHostHWND'))
+        $roots = New-Object System.Collections.Generic.List[IntPtr]
+        foreach ($rw in $rws) { [UboWin32]::Nudge($rw); $roots.Add($rw) }
+        if ($roots.Count -eq 0 -or ((Get-Date) - $bStart).TotalSeconds -ge 1.5) { $roots.Add($targetHwnd) }
+        foreach ($rh in $roots) {
+            try {
+                $el = $AE::FromHandle($rh)
+                if (-not $el) { continue }
+                foreach ($btn in $el.FindAll($TS::Descendants, $btnCond)) {
+                    $cur = $btn.Current
+                    if (-not $cur.IsEnabled) { continue }
+                    $nm = [string]$cur.Name
+                    if ($nm -eq '_') { continue }
+                    $norm = ConvertTo-UiLabel $nm
+                    if ([string]$cur.AutomationId -eq 'import' -or ($norm -and $strings.Restore.Contains($norm) -and -not $strings.Other.Contains($norm))) {
+                        $importBtn = $btn; break
+                    }
+                }
+            } catch { }
+            if ($importBtn) { break }
+        }
+        if (-not $importBtn) { Start-Sleep -Milliseconds 200 }
+    }
+    if (-not $importBtn) {
+        & $closeOwned
+        return @{ Ok = $false; Reason = 'Restore button not exposed via UIA' }
+    }
+    Start-Sleep -Milliseconds 150
+
+    $waitDlg = {
+        param([int]$Ms)
+        $end = (Get-Date).AddMilliseconds($Ms)
+        while ((Get-Date) -lt $end) {
+            $curPids = @(Get-ExePids $B.Exe)
+            foreach ($d in [UboWin32]::TopByClass('#32770')) {
+                if ($beforeDlgs.Contains($d.ToInt64())) { continue }
+                if (($curPids -contains ([UboWin32]::PidOf($d))) -or ([UboWin32]::GetWindow($d, 4) -eq $targetHwnd)) { return $d }
+            }
+            Start-Sleep -Milliseconds 150
+        }
+        return [IntPtr]::Zero
+    }
+
+    $sp = $null
+    try { if ($importBtn.TryGetCurrentPattern($scrPat, [ref]$sp) -and $sp) { $sp.ScrollIntoView() } } catch { }
+
+    $dlg = [IntPtr]::Zero
+    $ip = $null
     try {
-        $r = Invoke-WebRequest -Uri "$RepoRoot/releases/expanded_assets/$Tag" -UseBasicParsing -TimeoutSec 30 -Headers @{ 'User-Agent' = $UserAgent }
-        foreach ($m in [regex]::Matches([string]$r.Content, 'href="(/gorhill/uBlock/releases/download/[^"]+)"')) {
-            $rel = $m.Groups[1].Value -replace '&amp;', '&'
-            $u = 'https://github.com' + $rel
-            $n = [System.Uri]::UnescapeDataString(($rel -split '/')[-1])
-            if ($n) { $map[$n] = $u }
+        if ($importBtn.TryGetCurrentPattern($invPat, [ref]$ip) -and $ip) {
+            $ip.Invoke()
+            $dlg = & $waitDlg 1800
         }
     } catch { }
-    return $map
-}
-
-# 1) GitHub REST API (preferred when not rate limited; supports -Token / GITHUB_TOKEN)
-try {
-    # Invoke-RestMethod returns a JSON array as ONE object on Windows PowerShell 5.1;
-    # appending to @() enumerates it so $releases[0] is a single release object.
-    $apiResult = Invoke-RestMethod -Uri 'https://api.github.com/repos/gorhill/uBlock/releases?per_page=1' -Headers $ApiHeaders -TimeoutSec 30
-    $releases = @(); $releases += $apiResult
-    $latest = $releases[0]
-    if ($latest -and $latest.tag_name) {
-        $ReleaseTag = [string]$latest.tag_name
-        $ReleaseTags = @($releases | ForEach-Object { [string]$_.tag_name })
-        foreach ($a in $latest.assets) { $AssetUrls[[string]$a.name] = [string]$a.browser_download_url }
-        $ReleaseSource = 'GitHub REST API ($releases[0], per_page=1)'
+    if ($dlg -eq [IntPtr]::Zero) {
+        try {
+            [UboWin32]::SetForegroundWindow($targetHwnd) | Out-Null
+            $importBtn.SetFocus()
+            Start-Sleep -Milliseconds 120
+            [UboWin32]::TapKey(0x20)
+            $dlg = & $waitDlg 1500
+        } catch { }
     }
-} catch {
-    Write-Verbose "GitHub REST API unavailable ($($_.Exception.Message)); falling back to public feed."
-}
-
-# Supplement the release-tag list with the Atom feed for signed-XPI fallback (no API cost)
-if ($ReleaseTag) {
-    try {
-        [xml]$feed = (Invoke-WebRequest -Uri "$RepoRoot/releases.atom" -UseBasicParsing -TimeoutSec 30 -Headers @{ 'User-Agent' = $UserAgent }).Content
-        $feedEntries = @($feed.feed.entry)
-        if ($feedEntries.Count -gt 0) {
-            $ReleaseTags = @($feedEntries | ForEach-Object { [string]$_.title })
-            foreach ($e in $feedEntries) { $FeedContent += [string]$e.content.'#text' }
-        }
-    } catch { }
-}
-
-# 2) GitHub releases Atom feed — no REST API rate limit, newest published release first (includes pre-releases)
-if (-not $ReleaseTag) {
-    try {
-        $atomRaw = (Invoke-WebRequest -Uri "$RepoRoot/releases.atom" -UseBasicParsing -TimeoutSec 30 -Headers @{ 'User-Agent' = $UserAgent }).Content
-        [xml]$feed = $atomRaw
-        $entries = @($feed.feed.entry)
-        if ($entries.Count -gt 0) {
-            $ReleaseTag = [string]$entries[0].title
-            $ReleaseTags = @($entries | ForEach-Object { [string]$_.title })
-            foreach ($e in $entries) { $FeedContent += [string]$e.content.'#text' }
-            Add-FeedAssets ($FeedContent -join "`n")
-            $ReleaseSource = 'releases.atom feed (newest published, no API rate limit)'
-        }
-    } catch { Write-Verbose "releases.atom unavailable: $($_.Exception.Message)" }
-}
-
-# 3) Releases HTML page
-if (-not $ReleaseTag) {
-    try {
-        $page = [string](Invoke-WebRequest -Uri "$RepoRoot/releases" -UseBasicParsing -TimeoutSec 30 -Headers @{ 'User-Agent' = $UserAgent }).Content
-        $tags = @([regex]::Matches($page, '/gorhill/uBlock/releases/tag/([^"''?/<>\s]+)') | ForEach-Object { [System.Uri]::UnescapeDataString($_.Groups[1].Value) } | Select-Object -Unique)
-        if ($tags.Count -gt 0) {
-            $ReleaseTag = [string]$tags[0]
-            $ReleaseTags = @($tags)
-            $ReleaseSource = 'releases HTML page'
-        }
-    } catch { Write-Verbose "releases page unavailable: $($_.Exception.Message)" }
-}
-
-# 4) /releases/latest redirect (stable release only)
-if (-not $ReleaseTag) {
-    try {
-        $r = Invoke-WebRequest -Uri "$RepoRoot/releases/latest" -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 30 -Headers @{ 'User-Agent' = $UserAgent }
-        $final = ''
-        try { $final = [string]$r.BaseResponse.ResponseUri.AbsoluteUri } catch { }
-        if (-not $final) { try { $final = [string]$r.BaseResponse.RequestMessage.RequestUri.AbsoluteUri } catch { } }
-        if ($final -match '/releases/tag/([^/?#]+)') {
-            $ReleaseTag = [System.Uri]::UnescapeDataString($Matches[1])
-            $ReleaseTags = @($ReleaseTag)
-            $ReleaseSource = 'releases/latest redirect (stable)'
-        }
-    } catch { Write-Verbose "releases/latest unavailable: $($_.Exception.Message)" }
-}
-
-if (-not $ReleaseTag) { throw 'Could not resolve latest release from GitHub.' }
-if ($ReleaseTag -match '\s') { throw "Resolved ReleaseTag is not a single tag: '$ReleaseTag'" }
-$VersionAvailable = ConvertTo-UboComparableVersion $ReleaseTag
-Write-Verbose "Latest ReleaseTag: $ReleaseTag (source: $ReleaseSource)"
-
-# Keep only asset URLs belonging to the resolved tag (never mix releases)
-$cleanAssets = @{}
-foreach ($k in @($AssetUrls.Keys)) {
-    if ($AssetUrls[$k] -like "*/releases/download/$ReleaseTag/*") { $cleanAssets[$k] = $AssetUrls[$k] }
-}
-$AssetUrls = $cleanAssets
-
-# Asset URLs: API assets -> Atom feed links -> expanded_assets HTML -> tag-derived names
-if ($AssetUrls.Count -eq 0) {
-    $ex = Get-ExpandedAssetMap $ReleaseTag
-    foreach ($k in $ex.Keys) { $AssetUrls[$k] = $ex[$k] }
-}
-
-function New-AssetObj([string]$Name, [string]$Url) {
-    return [pscustomobject]@{ name = $Name; browser_download_url = $Url }
-}
-function Resolve-Asset([string]$Suffix) {
-    foreach ($k in @($AssetUrls.Keys)) {
-        if ($k -like "*$Suffix") { return (New-AssetObj $k $AssetUrls[$k]) }
+    if ($dlg -eq [IntPtr]::Zero) {
+        try {
+            [UboWin32]::SetForegroundWindow($targetHwnd) | Out-Null
+            if ($sp) { $sp.ScrollIntoView(); Start-Sleep -Milliseconds 120 }
+            $rect = $importBtn.Current.BoundingRectangle
+            if (-not $rect.IsEmpty -and $rect.Width -gt 2 -and $rect.Height -gt 2) {
+                [UboWin32]::ClickAt([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+                $dlg = & $waitDlg 1800
+            }
+        } catch { }
     }
-    return $null
-}
-
-$downloadBase = "$RepoRoot/releases/download/$ReleaseTag"
-$derived = @(
-    (New-AssetObj "uBlock0_$ReleaseTag.chromium.crx" "$downloadBase/uBlock0_$ReleaseTag.chromium.crx"),
-    (New-AssetObj "uBlock0_$ReleaseTag.chromium.zip" "$downloadBase/uBlock0_$ReleaseTag.chromium.zip"),
-    (New-AssetObj "uBlock0_$ReleaseTag.firefox.signed.xpi" "$downloadBase/uBlock0_$ReleaseTag.firefox.signed.xpi"),
-    (New-AssetObj "uBlock0_$ReleaseTag.firefox.xpi" "$downloadBase/uBlock0_$ReleaseTag.firefox.xpi")
-)
-foreach ($d in $derived) { if (-not $AssetUrls.ContainsKey($d.name)) { $AssetUrls[$d.name] = $d.browser_download_url } }
-
-$crxAsset      = Resolve-Asset '.chromium.crx'
-$zipAsset      = Resolve-Asset '.chromium.zip'
-$ffSignedAsset = Resolve-Asset '.firefox.signed.xpi'
-$ffUnsignAsset = Resolve-Asset '.firefox.xpi'
-if (-not $ffSignedAsset) {
-    foreach ($oldTag in $ReleaseTags) {
-        if ($oldTag -eq $ReleaseTag) { continue }
-        $oldMap = Get-ExpandedAssetMap $oldTag
-        foreach ($k in @($oldMap.Keys)) {
-            if ($k -like '*.firefox.signed.xpi') { $ffSignedAsset = New-AssetObj $k $oldMap[$k]; break }
-        }
-        if (-not $ffSignedAsset) { Add-FeedAssets ([string]($FeedContent -join "`n")) }
-        if ($ffSignedAsset) { break }
+    if ($dlg -eq [IntPtr]::Zero) {
+        & $closeOwned
+        return @{ Ok = $false; Reason = 'file picker dialog did not open' }
     }
+
+    # Populate Windows common Open dialog (#32770): Edit control ID 1148 (locale-independent)
+    Start-Sleep -Milliseconds 150
+    [UboWin32]::SetForegroundWindow($dlg) | Out-Null
+    $edit = [UboWin32]::FindChildEditById($dlg, 1148)
+    if ($edit -eq [IntPtr]::Zero) { $edit = [UboWin32]::FindChildEditById($dlg, 1152) }
+    $filled = $false
+    if ($edit -ne [IntPtr]::Zero) {
+        [UboWin32]::SetText($edit, $BackupPath)
+        Start-Sleep -Milliseconds 120
+        $filled = (([UboWin32]::TextOf($edit)) -eq $BackupPath)
+        if (-not $filled) {
+            try {
+                $vp = $null
+                $ee = $AE::FromHandle($edit)
+                if ($ee -and $ee.TryGetCurrentPattern($valPat, [ref]$vp) -and $vp) {
+                    $vp.SetValue($BackupPath); Start-Sleep -Milliseconds 120
+                    $filled = (([UboWin32]::TextOf($edit)) -eq $BackupPath)
+                }
+            } catch { }
+        }
+    } else {
+        try {
+            $de = $AE::FromHandle($dlg)
+            $ec = New-Object System.Windows.Automation.AndCondition (
+                (New-Object System.Windows.Automation.PropertyCondition ($AE::ControlTypeProperty, $CT::Edit)),
+                (New-Object System.Windows.Automation.PropertyCondition ($AE::AutomationIdProperty, '1148'))
+            )
+            $ee = $de.FindFirst($TS::Descendants, $ec)
+            $vp = $null
+            if ($ee -and $ee.TryGetCurrentPattern($valPat, [ref]$vp) -and $vp) { $vp.SetValue($BackupPath); $filled = $true }
+        } catch { }
+    }
+    if (-not $filled) {
+        [UboWin32]::PostMessage($dlg, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        & $closeOwned
+        return @{ Ok = $false; Reason = 'could not set file picker path' }
+    }
+
+    $waitDlgClosed = {
+        param([int]$Ms)
+        $end = (Get-Date).AddMilliseconds($Ms)
+        while ((Get-Date) -lt $end) {
+            if (-not [UboWin32]::IsWindow($dlg) -or -not [UboWin32]::IsWindowVisible($dlg)) { return $true }
+            Start-Sleep -Milliseconds 120
+        }
+        return $false
+    }
+    $openBtn = [UboWin32]::GetDlgItem($dlg, 1)
+    if ($openBtn -ne [IntPtr]::Zero) { [UboWin32]::PostMessage($openBtn, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }
+    $closed = & $waitDlgClosed 1500
+    if (-not $closed -and $openBtn -ne [IntPtr]::Zero) {
+        [UboWin32]::PostMessage($dlg, 0x0111, [IntPtr]1, $openBtn) | Out-Null
+        $closed = & $waitDlgClosed 1200
+    }
+    if (-not $closed) {
+        [UboWin32]::SetForegroundWindow($dlg) | Out-Null
+        Start-Sleep -Milliseconds 100
+        [UboWin32]::TapKey(0x0D)
+        $closed = & $waitDlgClosed 1200
+    }
+    if (-not $closed) {
+        [UboWin32]::PostMessage($dlg, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        & $closeOwned
+        return @{ Ok = $false; Reason = 'file picker did not submit' }
+    }
+
+    # Accept uBO's window.confirm() dialog (ASCII-escaped labels for EN/RU/ZH/KO/ES/TR/etc.)
+    $okNames = @(
+        'OK',
+        ([string][char]0x041E + [char]0x041A),
+        ([string][char]0x786E + [char]0x5B9A),
+        ([string][char]0x78BA + [char]0x5B9A),
+        ([string][char]0xD655 + [char]0xC778),
+        'Aceptar', 'Tamam', 'Oke'
+    )
+    $isPageClosed = {
+        if (-not [UboWin32]::IsWindow($targetHwnd)) { return $true }
+        if (-not $isNewWin) { return (([UboWin32]::TitleOf($targetHwnd)) -notlike '*uBlock*Settings*') }
+        return $false
+    }
+
+    $confirmed = $false; $confirmedByBtn = $false; $sentEnter = $false; $verifiedBy = $null
+    $cStart = Get-Date; $cEnd = $cStart.AddSeconds(5)
+    while ((Get-Date) -lt $cEnd) {
+        $snap = Get-UboStorageSnapshot $Ubo.ProfilePath $B.UserDataDir $Ubo.Id $backupLeaf
+        $hit = Test-UboSnapshotRestored $beforeSnap $snap $startMs
+        if ($hit) { $confirmed = $true; $verifiedBy = $hit; break }
+        if (& $isPageClosed) { break }
+        $pids = @(Get-ExePids $B.Exe)
+        try {
+            $fe = $AE::FocusedElement
+            if ($fe -and ($pids -contains $fe.Current.ProcessId) -and $fe.Current.ControlType -eq $CT::Button -and $fe.Current.IsEnabled) {
+                if ($okNames -contains ([string]$fe.Current.Name).Trim()) {
+                    $fp = $null
+                    if ($fe.TryGetCurrentPattern($invPat, [ref]$fp) -and $fp) { $fp.Invoke() } else { [UboWin32]::TapKey(0x0D) }
+                    $confirmed = $true; $confirmedByBtn = $true; break
+                }
+            }
+        } catch { }
+        $cands = New-Object System.Collections.Generic.List[IntPtr]
+        foreach ($h in [UboWin32]::TopByClass('Chrome_WidgetWin_1')) {
+            if ($h -ne $targetHwnd -and (([UboWin32]::GetWindow($h, 4) -eq $targetHwnd) -or (($pids -contains ([UboWin32]::PidOf($h))) -and -not $beforeWins.Contains($h.ToInt64())))) {
+                $cands.Add($h)
+            }
+        }
+        $cands.Add($targetHwnd)
+        foreach ($ch in $cands) {
+            try {
+                $ce = $AE::FromHandle($ch)
+                if (-not $ce) { continue }
+                foreach ($btn in $ce.FindAll($TS::Descendants, $btnCond)) {
+                    $cur = $btn.Current
+                    if (-not $cur.IsEnabled) { continue }
+                    if ([string]$cur.AutomationId -in @('import','export','reset')) { continue }
+                    if ($okNames -contains ([string]$cur.Name).Trim()) {
+                        $bp = $null
+                        if ($btn.TryGetCurrentPattern($invPat, [ref]$bp) -and $bp) { $bp.Invoke() }
+                        else { $btn.SetFocus(); [UboWin32]::TapKey(0x0D) }
+                        $confirmed = $true; $confirmedByBtn = $true; break
+                    }
+                }
+            } catch { }
+            if ($confirmed) { break }
+        }
+        if ($confirmed) { break }
+        if (-not $sentEnter -and ((Get-Date) - $cStart).TotalSeconds -ge 1.8) {
+            $fg = [UboWin32]::GetForegroundWindow()
+            if ($fg -eq $targetHwnd -or [UboWin32]::GetWindow($fg, 4) -eq $targetHwnd) {
+                $safe = $true
+                try {
+                    $fe = $AE::FocusedElement
+                    if ($fe) {
+                        $fn = ConvertTo-UiLabel ([string]$fe.Current.Name)
+                        if ([string]$fe.Current.AutomationId -in @('import','export','reset') -or $strings.Restore.Contains($fn) -or $strings.Other.Contains($fn)) { $safe = $false }
+                    }
+                } catch { }
+                if ($safe) { [UboWin32]::TapKey(0x0D); $sentEnter = $true; $confirmed = $true; break }
+            }
+        }
+        Start-Sleep -Milliseconds 180
+    }
+
+    # Verify restore via LevelDB snapshot (FileStream.Length avoids stale NTFS LastWriteTimeUtc
+    # on open LevelDB logs) plus uBO's own settings.html close triggered by vAPI.app.restart().
+    $lastSnap = $beforeSnap; $closedAt = $null
+    $vStart = Get-Date; $vEnd = $vStart.AddSeconds(7)
+    while (-not $verifiedBy -and (Get-Date) -lt $vEnd) {
+        $lastSnap = Get-UboStorageSnapshot $Ubo.ProfilePath $B.UserDataDir $Ubo.Id $backupLeaf
+        $hit = Test-UboSnapshotRestored $beforeSnap $lastSnap $startMs
+        if ($hit) { $verifiedBy = $hit; break }
+
+        $pageClosed = & $isPageClosed
+        if ($pageClosed -and -not $closedAt) { $closedAt = Get-Date }
+        $ldbChanged = ($lastSnap.Signature -ne $beforeSnap.Signature)
+
+        if ($pageClosed -and $ldbChanged -and ($confirmed -or $lastSnap.HasLeaf -or $lastSnap.HasMarker)) {
+            $verifiedBy = 'ldb+reload'; break
+        }
+        # Clicking OK on window.confirm() only closes settings.html when restoreUserData calls vAPI.app.restart().
+        if ($confirmedByBtn -and $pageClosed -and $closedAt -and ((Get-Date) - $closedAt).TotalSeconds -ge 0.9) {
+            $verifiedBy = 'ok+reload'; break
+        }
+        if ($confirmed -and -not $sentEnter -and -not $pageClosed -and ((Get-Date) - $vStart).TotalSeconds -ge 1.8) {
+            $fg = [UboWin32]::GetForegroundWindow()
+            if ($fg -eq $targetHwnd -or [UboWin32]::GetWindow($fg, 4) -eq $targetHwnd) {
+                $safe = $true
+                try {
+                    $fe = $AE::FocusedElement
+                    if ($fe) {
+                        $fn = ConvertTo-UiLabel ([string]$fe.Current.Name)
+                        if ([string]$fe.Current.AutomationId -in @('import','export','reset') -or $strings.Restore.Contains($fn) -or $strings.Other.Contains($fn)) { $safe = $false }
+                    }
+                } catch { }
+                if ($safe) { [UboWin32]::TapKey(0x0D) }
+            }
+            $sentEnter = $true
+        }
+        Start-Sleep -Milliseconds 250
+    }
+
+    if ($isNewWin -and [UboWin32]::IsWindow($targetHwnd)) {
+        Start-Sleep -Milliseconds $(if ($wasRunning) { 200 } else { 800 })
+        & $closeOwned
+    }
+    if ($verifiedBy) { return @{ Ok = $true; Reason = $verifiedBy } }
+    $diag = "confirmed=$confirmed byBtn=$confirmedByBtn closed=$(& $isPageClosed) dirs=$($lastSnap.Dirs) sigChanged=$($lastSnap.Signature -ne $beforeSnap.Signature) leaf=$($lastSnap.HasLeaf) marker=$($lastSnap.HasMarker)"
+    return @{ Ok = $false; Reason = "restore not verified ($diag)" }
 }
 
-# === Scan installed & running browsers + uBO versions =========================
-Write-Verbose "Scanning installed and running browsers (latest: $ReleaseTag)..."
-$runningMap = Get-RunningBrowserProcesses
-$candidates = @()
-$script:seenExe = @{}
+function Import-ChromiumUboSettings($B, $Ubo, $Settings, [string]$BackupPath, [bool]$EnableCloud, [string]$Label, $ExistingWs) {
+    $leaf = Split-Path $BackupPath -Leaf
+    $reasons = New-Object System.Collections.Generic.List[string]
+
+    # 1) Live CDP (DevToolsActivePort / chrome://inspect/#remote-debugging / --remote-debugging-port)
+    if ($ExistingWs -and $ExistingWs.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+        try {
+            if (Invoke-CdpRestore $ExistingWs $Ubo.Id $Settings.Compact $leaf $EnableCloud $Ubo.ProfilePath) {
+                return @{ Ok = $true; Method = 'live CDP' }
+            }
+            $reasons.Add('live CDP unverified')
+        } catch { $reasons.Add("live CDP: $($_.Exception.Message)") }
+    } else {
+        $ep = Find-LiveDevToolsEndpoint $B.UserDataDir $B.MainCmd
+        if ($ep) {
+            $ws = $null
+            try {
+                $ws = Connect-CdpBrowser $ep $Label
+                if (Invoke-CdpRestore $ws $Ubo.Id $Settings.Compact $leaf $EnableCloud $Ubo.ProfilePath) {
+                    return @{ Ok = $true; Method = 'live CDP' }
+                }
+                $reasons.Add('live CDP unverified')
+            } catch {
+                $reasons.Add("live CDP: $($_.Exception.Message)")
+            } finally { Close-CdpEndpoint $ws $ep }
+        }
+    }
+
+    # 2) Closed browser: temporary headless CDP session on loopback (closes only itself)
+    if ((@(Get-ExePids $B.Exe).Count -eq 0) -and $B.UserDataDir) {
+        $ep = Start-TempDevToolsBrowser $B $B.UserDataDir $Ubo
+        if ($ep) {
+            $ws = $null
+            try {
+                $ws = Connect-CdpBrowser $ep $Label
+                if (Invoke-CdpRestore $ws $Ubo.Id $Settings.Compact $leaf $EnableCloud $Ubo.ProfilePath) {
+                    return @{ Ok = $true; Method = 'headless CDP' }
+                }
+                $reasons.Add('headless CDP unverified')
+            } catch {
+                $reasons.Add("headless CDP: $($_.Exception.Message)")
+            } finally { Close-CdpEndpoint $ws $ep }
+        } else {
+            $reasons.Add('headless CDP port unavailable')
+        }
+    }
+
+    # 3) Running browser without DevTools port (or CDP blocked): Windows UI Automation, no restart
+    if (-not $NoUiAutomation) {
+        try {
+            $ur = Invoke-UiaRestore $B $Ubo $BackupPath
+            if ($ur.Ok) { return @{ Ok = $true; Method = 'UI Automation' } }
+            $reasons.Add("UIA: $($ur.Reason)")
+        } catch {
+            $reasons.Add("UIA: $($_.Exception.Message)")
+        }
+    } else {
+        $reasons.Add('UIA disabled by -NoUiAutomation')
+    }
+
+    return @{ Ok = $false; Method = $null; Reason = ($reasons -join '; ') }
+}
+
+# ---------------- main ----------------
+$verInfo = Resolve-TargetVersion
+if (-not $verInfo -and -not $RestoreOnly) {
+    Write-Tag 'ERR' 'could not resolve latest uBlock Origin version (pass -Version)' 'Red'
+    Finish 2; return
+}
+$latest    = if ($verInfo) { $verInfo.Version } else { 'installed' }
+$latestCmp = if ($verInfo) { ConvertTo-UboVersion $latest } else { $null }
+$appliedFile  = Join-Path $StageDir 'applied-settings.json'
+$appliedState = Read-AppliedState $appliedFile
+$backupLeaf   = 'uBO_Recommend_Settings.txt'
+
+# Discover installed and running browsers (deduplicated by full executable path)
+$runMap     = Get-RunningBrowserMap
+$candidates = New-Object System.Collections.Generic.List[object]
+$seenExe    = @{}
 function Add-Candidate([string]$Path, [string]$Source) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return }
     $p = $Path.Trim().Trim('"')
     if (Test-Path -LiteralPath $p -PathType Container) {
-        foreach ($guess in @('chrome.exe','firefox.exe','msedge.exe','brave.exe','vivaldi.exe','opera.exe','thorium.exe','librewolf.exe','waterfox.exe','floorp.exe','zen.exe','browser.exe','Application\chrome.exe')) {
-            $g = Join-Path $p $guess
-            if (Test-Path -LiteralPath $g -PathType Leaf) { $p = $g; break }
+        foreach ($g in @('turbo.exe','Application\turbo.exe','chrome.exe','Application\chrome.exe','msedge.exe','Application\msedge.exe','brave.exe','Application\brave.exe','vivaldi.exe','Application\vivaldi.exe','opera.exe','browser.exe','Application\browser.exe','thorium.exe','Application\thorium.exe','firefox.exe','librewolf.exe','waterfox.exe','floorp.exe','zen.exe')) {
+            $try = Join-Path $p $g
+            if (Test-Path -LiteralPath $try -PathType Leaf) { $p = $try; break }
         }
     }
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return }
     try { $p = (Get-Item -LiteralPath $p).FullName } catch { }
-    $key = $p.ToLowerInvariant()
-    if (-not $script:seenExe.ContainsKey($key)) {
-        $script:seenExe[$key] = $true
-        $script:candidates += @{ Exe = $p; Source = $Source }
-    }
+    $k = $p.ToLowerInvariant()
+    if (-not $seenExe.ContainsKey($k)) { $seenExe[$k] = $true; $candidates.Add(@{ Exe = $p; Source = $Source }) }
 }
 
-foreach ($bp in $BrowserPath) { Add-Candidate $bp 'CustomPath' }
-foreach ($rk in $runningMap.Keys) { Add-Candidate $runningMap[$rk].Exe 'Running' }
-foreach ($smiRoot in @('HKCU:\SOFTWARE\Clients\StartMenuInternet','HKLM:\SOFTWARE\Clients\StartMenuInternet','HKLM:\SOFTWARE\WOW6432Node\Clients\StartMenuInternet')) {
-    if (-not (Test-Path $smiRoot)) { continue }
-    foreach ($sub in (Get-ChildItem $smiRoot -ErrorAction SilentlyContinue)) {
-        $cmd = (Get-ItemProperty (Join-Path $sub.PSPath 'shell\open\command') -ErrorAction SilentlyContinue).'(default)'
-        Add-Candidate (Extract-ExeFromCommand $cmd) 'Registry'
+foreach ($bp in $BrowserPath) { Add-Candidate $bp 'param' }
+foreach ($rk in $runMap.Keys) { Add-Candidate $runMap[$rk].Exe 'running' }
+foreach ($smi in @('HKCU:\SOFTWARE\Clients\StartMenuInternet','HKLM:\SOFTWARE\Clients\StartMenuInternet','HKLM:\SOFTWARE\WOW6432Node\Clients\StartMenuInternet')) {
+    if (-not (Test-Path -LiteralPath $smi)) { continue }
+    foreach ($sub in @(Get-ChildItem -LiteralPath $smi -ErrorAction SilentlyContinue)) {
+        $cmd = (Get-ItemProperty -LiteralPath (Join-Path $sub.PSPath 'shell\open\command') -ErrorAction SilentlyContinue).'(default)'
+        Add-Candidate (Get-ExeFromCommand $cmd) 'registry'
     }
 }
-foreach ($apRoot in @('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths')) {
-    foreach ($apName in @('chrome.exe','centbrowser.exe','firefox.exe','msedge.exe','brave.exe','vivaldi.exe','opera.exe','browser.exe','thorium.exe','librewolf.exe','waterfox.exe','floorp.exe','zen.exe')) {
-        $apKey = Join-Path $apRoot $apName
-        if (Test-Path $apKey) { Add-Candidate (Get-ItemProperty $apKey -ErrorAction SilentlyContinue).'(default)' 'Registry' }
+foreach ($ap in @('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths')) {
+    foreach ($n in @('turbo.exe','msedge.exe','chrome.exe','brave.exe','vivaldi.exe','opera.exe','browser.exe','thorium.exe','firefox.exe','librewolf.exe','waterfox.exe','floorp.exe','zen.exe')) {
+        $ak = Join-Path $ap $n
+        if (Test-Path -LiteralPath $ak) { Add-Candidate (Get-ItemProperty -LiteralPath $ak -ErrorAction SilentlyContinue).'(default)' 'registry' }
     }
 }
-foreach ($cbKey in @('HKCU:\SOFTWARE\CentBrowser','HKLM:\SOFTWARE\CentBrowser')) {
-    if (Test-Path $cbKey) {
-        $props = Get-ItemProperty $cbKey -ErrorAction SilentlyContinue
-        foreach ($pn in @('InstallPath','Path','ExePath')) { if ($props.$pn) { Add-Candidate ([string]$props.$pn) 'Registry' } }
-    }
+$uninst = @()
+foreach ($uk in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
+    $uninst += @(Get-ItemProperty -Path $uk -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName })
 }
-$regEntries = @()
-foreach ($k in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
-    $regEntries += @(Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName })
-}
-foreach ($d in $BrowserDefs) {
-    foreach ($re in ($regEntries | Where-Object { $_.DisplayName -match $d.RegName })) {
-        if ($re.InstallLocation) { Add-Candidate ([string]$re.InstallLocation) 'Registry' }
-        if ($re.DisplayIcon) { Add-Candidate (Extract-ExeFromCommand ([string]$re.DisplayIcon)) 'Registry' }
+foreach ($d in $BROWSER_DEFS) {
+    foreach ($re in @($uninst | Where-Object { $_.DisplayName -match $d.Reg })) {
+        if ($re.InstallLocation) { Add-Candidate ([string]$re.InstallLocation) 'registry' }
+        if ($re.DisplayIcon)     { Add-Candidate (Get-ExeFromCommand ([string]$re.DisplayIcon)) 'registry' }
     }
-    foreach ($ex in $d.Exes) { Add-Candidate $ex 'StandardPath' }
+    foreach ($ex in $d.Exes) { Add-Candidate $ex 'standard' }
 }
 
-$inventory = @()
-foreach ($cand in $candidates) {
-    $info = Resolve-BrowserIdentity $cand.Exe
-    if (-not $info) { continue }
-    $dir = Split-Path -Parent $cand.Exe
-    $rKey = $cand.Exe.ToLowerInvariant()
-    $isRun = $runningMap.ContainsKey($rKey)
-    $ud = $null; $uboInfo = $null
-    if ($info.Engine -eq 'Chromium') {
-        $ud = Find-UserDataDir ([pscustomobject]@{ Id = $info.Id; Dir = $dir })
-        if ($ud) { $uboInfo = Find-InstalledUboInfo $ud }
+$inventory  = New-Object System.Collections.Generic.List[object]
+$strayDirs  = New-Object System.Collections.Generic.List[string]
+foreach ($c in $candidates) {
+    $id = Resolve-BrowserIdentity $c.Exe
+    if (-not $id) { continue }
+    if ($Browser -ne 'All' -and $id.Id -ine $Browser) { continue }
+    if (-not $Portable -and $id.Mode -eq 'Portable') { continue }
+
+    $dir = Split-Path $c.Exe -Parent
+    $rk  = $c.Exe.ToLowerInvariant()
+    $ri  = if ($runMap.ContainsKey($rk)) { $runMap[$rk] } else { $null }
+    $udPath = $null; $udSrc = 'none'; $ubo = $null
+
+    if ($id.Engine -eq 'Chromium') {
+        $ov = if ($UserDataDir -and ($Browser -ne 'All' -or $c.Source -eq 'param')) { $UserDataDir } else { $null }
+        $ud = Find-ChromiumUserData $id.Id $dir $ri $ov $id.Mode
+        if (-not $ud -and $UserDataDir) { $ud = Find-ChromiumUserData $id.Id $dir $ri $UserDataDir $id.Mode }
+        if ($ud) {
+            $udPath = $ud.Path; $udSrc = $ud.Source
+            $ubo = Find-InstalledChromiumUbo $udPath $(if ($ri) { $ri.ProfileDir } else { $null })
+        }
+        $stray = Join-Path $dir "Extensions\$CWS_ID"
+        if ((Test-Path -LiteralPath $stray) -and -not (Test-Path -LiteralPath (Join-Path $dir 'Preferences'))) {
+            $extBeside = Join-Path $dir 'Extensions'
+            if (-not ($ubo -and $ubo.UnpackedPath -and $ubo.UnpackedPath.StartsWith($extBeside, [StringComparison]::OrdinalIgnoreCase))) {
+                $strayDirs.Add($extBeside)
+            }
+        }
     } else {
-        $uboInfo = Find-InstalledGeckoUboInfo $info.Id
+        $gp = Find-GeckoProfiles $id.Id $dir $ri $id.Mode
+        $udSrc = $gp.Source
+        if ($gp.Profiles.Count -gt 0) {
+            $udPath = $gp.Profiles[0]
+            $ubo = Find-InstalledGeckoUbo $gp.Profiles
+        }
     }
-    $uboVerStr = if ($uboInfo) { $uboInfo.Version } else { 'none' }
-    $uboVerCmp = if ($uboInfo) { ConvertTo-UboComparableVersion $uboInfo.Version } else { $null }
-    $needsUpdate = $true; $uboAction = 'Install'
-    if ($Force) {
-        $needsUpdate = $true; $uboAction = if ($uboInfo) { 'ForceReinstall' } else { 'Install' }
-    } elseif ($uboVerCmp -and $VersionAvailable) {
-        if ($uboVerCmp -ge $VersionAvailable) { $needsUpdate = $false; $uboAction = 'UpToDate' }
-        else { $needsUpdate = $true; $uboAction = 'Update' }
+
+    $uboVer = if ($ubo) { $ubo.Version } else { 'none' }
+    $uboCmp = if ($ubo) { ConvertTo-UboVersion $ubo.Version } else { $null }
+    $wantStable = [bool]$Stable -and (-not $Prerelease)
+    $action = 'Install'
+    if ($id.Id -eq 'chrome' -and $id.Major -ge 139) { $action = 'Unsupported' }
+    elseif ($RestoreOnly) { $action = if ($ubo) { 'Restore' } else { 'Install' } }
+    elseif ($Force) { $action = if ($ubo) { 'Reinstall' } else { 'Install' } }
+    elseif ($uboCmp -and $latestCmp -and $uboCmp -ge $latestCmp) { $action = 'UpToDate' }
+    elseif ($ubo -and $wantStable -and $verInfo -and $verInfo.Pre -and ($ubo.Version -notmatch '(?i)(rc|b)\d')) {
+        $action = 'Hold'
     }
-    $cmdLine = if ($isRun) { [string]$runningMap[$rKey].Cmd } else { '' }
-    $inventory += [pscustomobject]@{
-        Id = $info.Id; Name = $info.Name; Engine = $info.Engine; Version = $info.Version
-        Mode = $info.Mode; Running = $isRun; CmdLine = $cmdLine; Source = $cand.Source; Exe = $cand.Exe; Dir = $dir
-        Mv2Safe = $info.Mv2Safe; UserDataDir = $ud
-        UboId = if ($uboInfo) { $uboInfo.Id } else { $null }
-        IsUnpacked = if ($uboInfo) { [bool]$uboInfo.IsUnpacked } else { $false }
-        UnpackedPath = if ($uboInfo) { $uboInfo.UnpackedPath } else { $null }
-        UboVersion = $uboVerStr; NeedsUpdate = $needsUpdate; UboAction = $uboAction
+    elseif ($ubo -and $id.PolicyKey -and -not $UseCrx -and -not $UseUnpacked -and $verInfo -and $verInfo.Pre -and ($ubo.Id -eq $EDGE_ID)) {
+        # Edge Add-ons only publishes stable builds; keep stable on policy-managed browsers during an rc.
+        $action = 'Hold'
     }
+    elseif ($ubo) { $action = 'Update' }
+
+    $expUd = if ($ri -and $ri.ExplicitUserData) { $ri.ExplicitUserData } elseif ($udSrc -eq 'param') { $udPath } else { $null }
+    $entry = [pscustomobject]@{
+        Id = $id.Id; Name = $id.Name; Engine = $id.Engine; Mode = $id.Mode
+        Version = $id.Version; PolicyKey = $id.PolicyKey; Exe = $c.Exe; Dir = $dir
+        Running = [bool]$ri; Pids = $(if ($ri) { $ri.Count } else { 0 })
+        MainCmd = $(if ($ri) { $ri.MainCmd } else { '' })
+        ExplicitUserData = $expUd
+        ProfileDir = $(if ($ri) { $ri.ProfileDir } else { $null })
+        UserDataDir = $udPath; UdSource = $udSrc
+        UboInfo = $ubo
+        UboId = $(if ($ubo) { $ubo.Id } else { $null })
+        UboProfile = $(if ($ubo) { $ubo.Profile } else { $null })
+        UboVersion = $uboVer; IsUnpacked = $(if ($ubo) { $ubo.IsUnpacked } else { $false })
+        UnpackedPath = $(if ($ubo) { $ubo.UnpackedPath } else { $null })
+        Channel = $(if ($ubo) { Get-UpdateChannel $ubo } else { '-' })
+        Action = $action; Settings = 'pending'
+    }
+    $sk = Get-AppliedStampKey $entry $ubo
+    if ($appliedState.ContainsKey($sk)) { $entry.Settings = [string]$appliedState[$sk].method }
+    elseif (Test-AdminSettingsPresent $entry) { $entry.Settings = 'policy' }
+    elseif ($id.Engine -eq 'Chromium' -and $ubo -and (Test-UboRestoreInLevelDb $ubo.ProfilePath $ubo.Id 0 $backupLeaf $udPath)) { $entry.Settings = 'restored' }
+    elseif ($action -eq 'Unsupported') { $entry.Settings = '-' }
+    $inventory.Add($entry)
 }
 
 if ($inventory.Count -eq 0) {
-    $blindProcs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -in @('chrome','cent','centbrowser','firefox','msedge','brave','vivaldi','opera','thorium','supermium','librewolf','waterfox','floorp','zen','browser') } | Select-Object -ExpandProperty ProcessName -Unique)
-    if ($blindProcs.Count -gt 0) {
-        Write-Warn "Running browser(s) [$($blindProcs -join ', ')] hid their path (elevated). Re-run elevated or pass -BrowserPath."
+    if ($script:BlindProcs.Count -gt 0) {
+        Write-Tag 'ERR' ("running browser(s) [{0}] hid their path (elevated); re-run as admin or pass -BrowserPath" -f ($script:BlindProcs -join ', ')) 'Red'
+        Finish 3; return
+    }
+    Write-Tag 'ERR' 'no supported browsers detected' 'Red'
+    Finish 4; return
+}
+
+if ($ScanOnly) {
+    $srcTag = if ($verInfo) { $verInfo.Source } else { 'offline' }
+    Write-Host ("{0} {1}  |  Target: uBlock Origin {2} ({3})  |  Admin: {4}" -f $script:ScriptName, $ScriptVersion, $latest, $srcTag, $IsAdmin)
+    $inventory | Select-Object Name, Mode, Running, Pids, UboVersion, Channel, Action, Settings, UdSource, UserDataDir | Format-Table -AutoSize
+    if (@($inventory | Where-Object { $_.Action -eq 'Hold' }).Count -gt 0) {
+        Write-Tag 'NOTE' 'Hold = policy-managed store build or -Stable target kept while newest release is a prerelease' 'Cyan'
+    }
+    foreach ($sd in $strayDirs) { Write-Tag 'NOTE' "stray rev 1.5.1 folder (safe to delete): $sd" 'Cyan' }
+    Finish 0; return
+}
+
+$supported = @($inventory | Where-Object { $_.Action -ne 'Unsupported' })
+# Deferred: printed only on non-clean outcomes (a fully successful run stays quiet).
+$mv2Notes = @($inventory | Where-Object { $_.Action -eq 'Unsupported' } |
+    ForEach-Object { "{0} {1}: MV2 removed upstream (skipped; use uBlock Origin Lite)" -f $_.Name, $_.Version })
+if ($supported.Count -eq 0) {
+    foreach ($n in $mv2Notes) { Write-Tag 'NOTE' $n 'Gray' }
+    Write-Tag 'ERR' 'no MV2-supported browsers found to install uBlock Origin' 'Red'
+    Finish 4; return
+}
+
+# Early exit when every supported detected browser is already at or above the target.
+# An installed build newer than the most recent release is simply up to date - no warning.
+$pending = @($supported | Where-Object { $_.Action -notin @('UpToDate','Hold') })
+if (-not $RestoreOnly -and -not $Force -and $pending.Count -eq 0) {
+    $ch = $supported[0].Channel
+    $selfNote = if ($ch -in @('github-cdn','edge-cdn','cws-cdn','amo-cdn')) { "channel=$ch, browser self-updates" } else { "channel=$ch" }
+    $curText  = (@($supported | ForEach-Object { $_.UboVersion } | Where-Object { $_ -and $_ -ne 'none' } | Sort-Object -Unique) -join ', ')
+    if (-not $curText) { $curText = $supported[0].UboVersion }
+    $newer = @($supported | Where-Object {
+        $_.UboVersion -and $_.UboVersion -ne 'none' -and $latestCmp -and
+        (ConvertTo-UboVersion $_.UboVersion) -and ((ConvertTo-UboVersion $_.UboVersion) -gt $latestCmp)
+    })
+    $held = @($supported | Where-Object { $_.Action -eq 'Hold' })
+    if ($newer.Count -gt 0) {
+        Write-Host ("uBlock Origin {0} already installed - nothing to do (newer than the most recent release {1} from {2}; {3})" -f $curText, $latest, $verInfo.Source, $selfNote) -ForegroundColor Green
+    } elseif ($held.Count -gt 0) {
+        Write-Host ("uBlock Origin {0} installed - most recent release {1} is a prerelease; nothing to do (use -Prerelease to install it)" -f $curText, $latest) -ForegroundColor Green
     } else {
-        Write-Warn 'No supported browsers detected.'
+        Write-Host ("uBlock Origin {0} already installed - nothing to do ({1})" -f $curText, $selfNote) -ForegroundColor Green
     }
-    return
+    if (-not $SkipRestore) {
+        $unstamped = @($supported | Where-Object { $_.Settings -eq 'pending' } | ForEach-Object { $_.Name })
+        if ($unstamped.Count -gt 0) {
+            Write-Warn ("RU AdList settings not yet recorded for {0}; run with -RestoreOnly to import" -f ($unstamped -join ', '))
+        }
+    }
+    Finish 0; return
 }
-$tableText = ($inventory | Select-Object Name, Version, Running, UboVersion, UboAction | Format-Table -AutoSize | Out-String).Trim()
-if ($ScanOnly) { Write-Host "Latest: $ReleaseTag"; Write-Host $tableText; return }
-Write-Verbose $tableText
 
-if ($AllBrowsers) {
-    $targetIds = @($AllowedBrowsers)
+$work = if ($RestoreOnly) {
+    @($supported)
+} elseif (-not $SkipRestore) {
+    @($supported | Where-Object { ($_.Action -notin @('UpToDate','Hold')) -or $_.Settings -eq 'pending' })
 } else {
-    $detectedIds = @($inventory | ForEach-Object { $_.Id } | Select-Object -Unique)
-    $targetIds = @($AllowedBrowsers | Where-Object { $detectedIds -contains $_ })
+    @($pending)
 }
-if ($targetIds.Count -eq 0) { Write-Warn 'No matching browsers to configure.'; return }
 
-# Exit early if uBlock Origin is already current in all detected browsers
-$activeTargets = @($inventory | Where-Object { $targetIds -contains $_.Id -and $_.Exe })
-if (-not $Force -and -not $RestoreOnly) {
-    $pending = @($activeTargets | Where-Object { $_.UboAction -ne 'UpToDate' })
-    if ($activeTargets.Count -gt 0 -and $pending.Count -eq 0) {
-        Write-Ok "uBlock Origin $($activeTargets[0].UboVersion) is already installed, exiting..."
-        return
+if ($RestoreOnly) {
+    Write-Step ("restore-only - {0} browser(s) targeted" -f $work.Count) 15
+} else {
+    # "(github-rc)" in the target line already marks a prerelease; no extra NOTE on success.
+    Write-Step ("target {0} ({1}) - {2} of {3} browser(s) to update" -f $latest, $verInfo.Source, $pending.Count, $supported.Count) 15
+}
+
+if (-not (Test-Path -LiteralPath $StageDir)) { New-Item -ItemType Directory -Path $StageDir -Force | Out-Null }
+$settings = $null; $backupPath = Join-Path $StageDir $backupLeaf; $adminJson = $null
+$cloudTag = if ($Cloud) { 'on' } else { 'off' }
+if (-not $SkipRestore) {
+    # Same-day cache: the wiki backup rarely changes, and re-runs must stay under budget.
+    $cacheOk = $false
+    if ((Test-Path -LiteralPath $backupPath -PathType Leaf) -and -not $RefreshSettings) {
+        try {
+            if ((Get-Item -LiteralPath $backupPath).LastWriteTime.Date -eq (Get-Date).Date) {
+                $cachedRaw = Get-Content -LiteralPath $backupPath -Raw -Encoding UTF8
+                $cachedCfg = $cachedRaw | ConvertFrom-Json
+                if ([bool]$cachedCfg.userSettings.cloudStorageEnabled -eq $Cloud) {
+                    $compact = $cachedCfg | ConvertTo-Json -Depth 40 -Compress
+                    $settings = [pscustomobject]@{ Source = 'cached today'; Pretty = $cachedRaw; Compact = $compact; Sha256 = (Get-JsonSha256 $compact) }
+                    $cacheOk = $true
+                }
+            }
+        } catch { }
     }
-}
-if (-not $DryRun -and -not (Test-Path $StageDir)) { New-Item -ItemType Directory -Path $StageDir -Force | Out-Null }
-
-# Fetch settings strictly from the RU AdList wiki
-Write-Verbose "Fetching settings index: $WikiUrl"
-$wikiHtml = Get-RemoteText $WikiUrl
-$cfgMatch = [regex]::Match($wikiHtml, 'https://github\.com/user-attachments/files/\d+/uBO_Recommend_Settings[^"''<>\s)]*\.(?:txt|json)')
-if (-not $cfgMatch.Success) { throw "Could not find a uBO_Recommend_Settings link on $WikiUrl" }
-$CfgUrl = $cfgMatch.Value
-Write-Verbose "Settings file URL: $CfgUrl"
-$SettingsJson = (Get-RemoteText $CfgUrl).Trim()
-try { $parsedSettings = $SettingsJson | ConvertFrom-Json } catch { throw "Downloaded settings is not valid JSON." }
-if ($null -eq $parsedSettings.userSettings -and $null -eq $parsedSettings.selectedFilterLists) { throw "Downloaded file is not a uBlock Origin backup." }
-if ($EnableCloudStorage) {
-    if ($null -eq $parsedSettings.userSettings) { $parsedSettings | Add-Member -NotePropertyName userSettings -NotePropertyValue ([pscustomobject]@{}) -Force }
-    $parsedSettings.userSettings | Add-Member -NotePropertyName cloudStorageEnabled -NotePropertyValue $true -Force
-    $SettingsJson = ConvertTo-Json -InputObject $parsedSettings -Depth 40
-    Write-Verbose 'Enabled userSettings.cloudStorageEnabled in the downloaded wiki backup.'
-}
-$BackupPath = Join-Path $StageDir 'uBO_Recommend_Settings.txt'
-if (-not $DryRun) { [System.IO.File]::WriteAllText($BackupPath, $SettingsJson, $Utf8NoBom) }
-
-$geckoTargets    = @($activeTargets | Where-Object { $_.Engine -eq 'Gecko' })
-$chromiumTargets = @($activeTargets | Where-Object { $_.Engine -eq 'Chromium' -and ($_.Id -ne 'chrome' -or $_.Mv2Safe) })
-$geckoNeed       = @($geckoTargets | Where-Object { $_.NeedsUpdate })
-$chromiumNeed    = @($chromiumTargets | Where-Object { $_.NeedsUpdate })
-
-$settingsSha = ([System.BitConverter]::ToString((New-Object System.Security.Cryptography.SHA256Managed).ComputeHash($Utf8NoBom.GetBytes($SettingsJson))) -replace '-', '').ToLowerInvariant()
-$appliedFile = Join-Path $StageDir 'applied-settings.json'
-$appliedState = @{}
-if (Test-Path -LiteralPath $appliedFile) {
-    try { foreach ($p in (Get-Content -Raw -Encoding UTF8 $appliedFile | ConvertFrom-Json).PSObject.Properties) { $appliedState[$p.Name] = $p.Value } } catch { }
-}
-
-# --- Firefox / Gecko (policy-free, no restart) --------------------------------
-if ($InstallExt -and -not $RestoreOnly -and $geckoNeed.Count -gt 0) {
-    $chosenXpi = if ($FirefoxMode -eq 'unsigned' -and $ffUnsignAsset) { $ffUnsignAsset } elseif ($ffSignedAsset) { $ffSignedAsset } else { $ffUnsignAsset }
-    $XpiPath = Join-Path $StageDir 'uBlock0_firefox.xpi'
-    if ($chosenXpi -and (Save-PackageFile $chosenXpi.browser_download_url $XpiPath $chosenXpi.name)) {
-        foreach ($b in $geckoNeed) {
-            Write-Output "Installing uBlock Origin $ReleaseTag for $($b.Name)..."
-            if (-not $DryRun) { Start-Process -FilePath $b.Exe -ArgumentList @('"' + $XpiPath + '"') }
-        }
-        Write-Verbose "Firefox settings (manual restore): $BackupPath"
+    if (-not $cacheOk) {
+        $settings = Get-RuAdlistSettings $Cloud
+        [IO.File]::WriteAllText($backupPath, $settings.Pretty, $Utf8NoBom)
     }
+    $adminJson = $settings.Compact
+    Write-Step ("RU AdList settings ready ({0}, cloud {1})" -f $settings.Source, $cloudTag) 25
 }
 
-# --- Chromium: lazy downloads (zip fetched only if a browser requires unpacked) ---
-$script:UnpackedManifestDir = $null; $script:ZipAttempted = $false
-$script:CrxPath = Join-Path $StageDir "uBlock0_$ReleaseTag.chromium.crx"; $script:CrxReady = $false; $script:CrxAttempted = $false
-function Get-UnpackedBuild {
-    if ($script:ZipAttempted) { return $script:UnpackedManifestDir }
-    $script:ZipAttempted = $true
-    if (-not $zipAsset) { return $null }
-    $zipPath = Join-Path $StageDir $zipAsset.name
-    $unpacked = Join-Path $StageDir 'unpacked-chromium'
-    if ((Save-PackageFile $zipAsset.browser_download_url $zipPath $zipAsset.name) -and -not $DryRun) {
-        if (Test-Path $unpacked) { Remove-Item $unpacked -Recurse -Force }
-        Expand-Archive -Path $zipPath -DestinationPath $unpacked -Force
-        $mf = Get-ChildItem -Path $unpacked -Filter 'manifest.json' -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
-        $script:UnpackedManifestDir = if ($mf) { $mf.DirectoryName } else { $unpacked }
+$recordStamp = {
+    param($B, $Ubo, [string]$Method)
+    if (-not $settings) { return }
+    $k = Get-AppliedStampKey $B $Ubo
+    $appliedState[$k] = [ordered]@{
+        settingsSha = $settings.Sha256
+        uboId       = $(if ($Ubo) { $Ubo.Id } else { $null })
+        uboVersion  = $(if ($Ubo) { $Ubo.Version } else { $latest })
+        method      = $Method
+        timestamp   = (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss')
     }
-    return $script:UnpackedManifestDir
-}
-function Get-CrxPackage {
-    if ($script:CrxAttempted) { return $script:CrxReady }
-    $script:CrxAttempted = $true
-    if ($crxAsset) { $script:CrxReady = Save-PackageFile $crxAsset.browser_download_url $script:CrxPath $crxAsset.name }
-    return $script:CrxReady
+    Save-AppliedState $appliedState $appliedFile
 }
 
-foreach ($b in $chromiumTargets) {
-    $ud = if ($b.UserDataDir) { $b.UserDataDir } else { Find-UserDataDir $b }
-    $ep = $null; $ws = $null
-    if ($b.Running -and $ud) { $ep = Find-LiveDevToolsEndpoint $ud $b.CmdLine }
-    if ($ep) { try { $ws = Connect-CdpBrowser $ep } catch { Write-Verbose "$($b.Name): live CDP attach failed."; $ws = $null; $ep = $null } }
+$policyOk = 0; $installedOk = 0; $prompted = 0; $unpackedOk = 0
+$restoredOk = 0; $restoreFailed = 0; $skipped = 0; $idx = 0
+$unconfirmedCrx = $null; $needAdminHint = $false; $needFallbackNote = $false
 
+foreach ($b in $work) {
+    $idx++
+    $pct         = 25 + [int][math]::Round(65 * ($idx / $work.Count))
+    $label       = if ($b.Mode -eq 'Portable') { "$($b.Name) (Portable)" } else { $b.Name }
+    $needInstall = (-not $RestoreOnly) -and ($b.Action -notin @('UpToDate','Hold'))
+    $liveEp = $null; $liveWs = $null
     try {
-        $updatedSilently = $false; $promptedCrx = $false
-        if ($InstallExt -and -not $RestoreOnly -and $b.NeedsUpdate) {
-            $verb = if ($b.UboId) { 'Updating' } else { 'Installing' }
-            Write-Output "$verb uBlock Origin $ReleaseTag ($($b.Name))..."
-            if ($DryRun) {
-                $pkgKind = if ($b.IsUnpacked -and $b.UnpackedPath) { 'chromium.zip (unpacked in-place update)' } elseif ($UseUnpacked -and -not $b.Running) { 'chromium.zip (-UseUnpacked)' } else { 'chromium.crx (skipping zip)' }
-                Write-Verbose "[DryRun] $($b.Name): would use $pkgKind"
-                continue
+        if ($b.Engine -eq 'Gecko') {
+            $wrote = $false
+            try {
+                Set-GeckoPolicy $b.Dir $adminJson $needInstall
+                $wrote = $true
+            } catch {
+                if ($IsAdmin) { throw }
             }
-            # 1) Unpacked install: download zip on demand, replace files in place & reload over live CDP
-            if ($b.IsUnpacked -and $b.UnpackedPath) {
-                $unpackedDir = Get-UnpackedBuild
-                if ($unpackedDir) {
-                    Sync-UnpackedDir $unpackedDir $b.UnpackedPath
-                    if ($ws -and $b.UboId -and (Invoke-CdpUpdate $ws $b.UboId $true) -eq 'updated') {
-                        Write-Ok "$($b.Name): updated in place (no restart)."
+            if ($wrote) {
+                if ($needInstall) { $policyOk++ }
+                if (-not $SkipRestore) { $restoredOk++; & $recordStamp $b $b.UboInfo 'policies.json' }
+                $msg = if ($needInstall -and -not $SkipRestore) { 'policies.json + adminSettings written (no restart)' }
+                       elseif ($needInstall) { 'policies.json written (no restart)' }
+                       else { "settings written to policies.json (cloud $cloudTag, no restart)" }
+                Write-Step "$label - $msg" $pct
+            } else {
+                $msOk = $false
+                if (-not $SkipRestore) { $msOk = Set-GeckoManagedStorage $adminJson }
+                if ($needInstall) {
+                    $xpi = $null
+                    try { $xpi = Get-GitHubAsset '.firefox.signed.xpi' $latest } catch { }
+                    if (-not $xpi) {
+                        $xpi = Save-Package -Url $AMO_XPI -OutFile (Join-Path $StageDir 'uBlock0_latest.firefox.signed.xpi')
+                    }
+                    Start-Process -FilePath $b.Exe -ArgumentList ('"{0}"' -f $xpi) | Out-Null
+                    $prompted++; $needAdminHint = $true
+                }
+                if (-not $SkipRestore) {
+                    if ($msOk) {
+                        $restoredOk++; & $recordStamp $b $b.UboInfo 'HKCU ManagedStorage'
+                        $msg = if ($needInstall) { "force_installed + HKCU ManagedStorage written (silent, no restart)" }
+                               else { "settings written via HKCU ManagedStorage (cloud $cloudTag, no restart)" }
+                        Write-Step "$label - $msg" $pct
                     } else {
-                        Write-Ok "$($b.Name): unpacked files updated on disk (no restart; reload in chrome://extensions)."
+                        $restoreFailed++; $needFallbackNote = $true
+                        Write-Warn ("{0}: could not write policies.json or HKCU ManagedStorage (run elevated)" -f $label)
                     }
-                    $updatedSilently = $true
-                }
-            }
-            # 2) Packed CRX with live DevTools: trigger manifest update check + reload (downloads neither zip nor crx)
-            if (-not $updatedSilently -and $b.UboId -and $ws) {
-                $uRes = Invoke-CdpUpdate $ws $b.UboId $false
-                Write-Verbose "$($b.Name): requestUpdateCheck -> $uRes"
-                if ($uRes -eq 'updated') {
-                    Write-Ok "$($b.Name): updated via extension updater (no restart)."
-                    $updatedSilently = $true
-                }
-            }
-            # 3) Fallback: use zip only when explicitly requested for a closed browser or when .crx is unavailable
-            if (-not $updatedSilently) {
-                if ($UseUnpacked -and -not $b.Running) {
-                    $unpackedDir = Get-UnpackedBuild
-                    if ($unpackedDir) {
-                        Start-Process -FilePath $b.Exe -ArgumentList @(('--load-extension="' + $unpackedDir + '"'))
-                        Write-Ok "$($b.Name): launched with unpacked uBlock Origin $ReleaseTag."
-                    }
-                } elseif (Get-CrxPackage) {
-                    Start-Process -FilePath $b.Exe -ArgumentList @('"' + $script:CrxPath + '"')
-                    $promptedCrx = $true
-                    Write-Warn "$($b.Name): silent off-store install blocked without live DevTools/policy; opened CRX in browser (no restart)."
                 } else {
-                    $unpackedDir = Get-UnpackedBuild
-                    if ($unpackedDir -and -not $b.Running) {
-                        Start-Process -FilePath $b.Exe -ArgumentList @(('--load-extension="' + $unpackedDir + '"'))
-                        Write-Ok "$($b.Name): .crx unavailable; launched with unpacked uBlock Origin $ReleaseTag."
-                    } elseif ($unpackedDir) {
-                        Write-Warn "$($b.Name): .crx unavailable; extracted unpacked build to $unpackedDir"
-                    }
+                    Write-Step "$label - opened $(Split-Path $xpi -Leaf) (no restart)" $pct
                 }
             }
-        }
-
-        if ($SkipRestore -or $DryRun -or -not $ud) { continue }
-        $uboInfo = Find-InstalledUboInfo $ud
-        if ($promptedCrx) {
-            $prevCmp = if ($b.UboVersion -ne 'none') { ConvertTo-UboComparableVersion $b.UboVersion } else { $null }
-            $waitLimit = (Get-Date).AddSeconds(30)
-            while ((Get-Date) -lt $waitLimit) {
-                $cur = Find-InstalledUboInfo $ud
-                $curCmp = if ($cur) { ConvertTo-UboComparableVersion $cur.Version } else { $null }
-                if ($cur -and ((-not $prevCmp) -or ($curCmp -and $curCmp -gt $prevCmp))) { $uboInfo = $cur; break }
-                Start-Sleep -Seconds 2
-            }
-        }
-        if (-not $uboInfo) { continue }
-        $stampKey = ($b.Id + '|' + $ud.ToLowerInvariant())
-        $prevStamp = $appliedState[$stampKey]
-        if (-not $Force -and -not $RestoreOnly -and $prevStamp -and $prevStamp.settingsSha -eq $settingsSha -and $prevStamp.uboId -eq $uboInfo.Id -and $prevStamp.uboVersion -eq $uboInfo.Version) {
-            Write-Verbose "$($b.Name): settings already applied."
             continue
         }
 
-        $relaunchAfter = $false
-        if (-not $ws) {
-            $isStillRunning = $false
-            try { $isStillRunning = [bool](Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -eq $b.Exe -or ($b.Dir -and $_.ExecutablePath.StartsWith($b.Dir))) } | Select-Object -First 1) } catch { }
-            if ($isStillRunning -and -not $AllowRestart) {
-                try { Set-Clipboard -Value $BackupPath } catch { }
-                Write-Warn "$($b.Name): running without DevTools port; skipped restart to apply settings. Enable chrome://inspect/#remote-debugging or pass -AllowRestart (backup path copied to clipboard)."
-                continue
-            }
-            if ($isStillRunning -and $AllowRestart) {
-                $relaunchAfter = $true
+        # Chromium: never guess or write Extensions\ beside the executable
+        if ($b.Mode -eq 'Portable' -and -not $b.UserDataDir) {
+            throw 'User Data folder not found (check chrome://version or pass -UserDataDir)'
+        }
+
+        $ubo = $b.UboInfo
+        $settingsViaPolicy = $null
+        $promptUtc = [DateTime]::UtcNow
+        $crxUsed = $null
+        $crxChannels = @()
+        $pendingNextStart = $false
+        $installNote = ''
+
+        if ($needInstall) {
+            if ($b.IsUnpacked -and $b.UnpackedPath) {
+                $src = Get-UnpackedBuild $latest
+                Sync-UnpackedDir $src $b.UnpackedPath
+                $reloaded = $false
+                if ($b.Running) {
+                    $liveEp = Find-LiveDevToolsEndpoint $b.UserDataDir $b.MainCmd
+                    if ($liveEp) {
+                        try {
+                            $liveWs = Connect-CdpBrowser $liveEp $label
+                            $reloaded = Invoke-CdpReloadExtension $liveWs $b.UboId
+                        } catch { Close-CdpEndpoint $liveWs $liveEp; $liveWs = $null; $liveEp = $null }
+                    }
+                }
+                $ubo = Find-InstalledChromiumUbo $b.UserDataDir $b.ProfileDir
+                $unpackedOk++
+                $installNote = if ($reloaded) { 'unpacked updated & reloaded' } else { 'unpacked updated in place' }
+            } elseif ($b.PolicyKey -and -not $UseCrx -and -not $UseUnpacked -and $NoConfirm -and -not $RequireConfirm) {
+                # Silent route: ExtensionInstallForcelist (id;Edge update feed) installs without
+                # an Add extension prompt. HKLM when elevated, HKCU otherwise. Applies on the
+                # browser's own next policy refresh/start - the script never restarts it.
+                $extra = if ($b.Id -eq 'edge') { @($b.UboId) } else { @($CWS_ID, $b.UboId) }
+                $hive = if ($IsAdmin) { 'HKLM' } else { 'HKCU' }
+                $silentOk = $false
                 try {
-                    Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -eq $b.Exe -or ($b.Dir -and $_.ExecutablePath.StartsWith($b.Dir))) } | ForEach-Object {
-                        try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch { }
-                    }
-                } catch { Get-Process -Name ([System.IO.Path]::GetFileNameWithoutExtension($b.Exe)) -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
-                $waitEnd = (Get-Date).AddSeconds(12)
-                while ((Get-Date) -lt $waitEnd) {
-                    $still = $null
-                    try { $still = Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -eq $b.Exe -or ($b.Dir -and $_.ExecutablePath.StartsWith($b.Dir))) } | Select-Object -First 1 } catch { }
-                    if (-not $still) { break }
-                    Start-Sleep -Milliseconds 400
+                    $null = Set-ChromiumPolicy $b.PolicyKey $adminJson $extra $true $hive
+                    $silentOk = $true
+                } catch {
+                    Write-Warn ("{0}: {1} force-list failed ({2}) - using CRX channel" -f $label, $hive, $_.Exception.Message)
+                    $crxChannels = @(Get-CrxChannels $(if ($verInfo) { $verInfo.Source } else { 'github' }))
                 }
+                if ($silentOk) {
+                    $policyOk++; $pendingNextStart = $true
+                    if (-not $SkipRestore) { $settingsViaPolicy = "$hive policy" }
+                    $installNote = "$hive ExtensionInstallForcelist written (silent, no user prompt)"
+                }
+            } elseif ($UseUnpacked) {
+                $src = Get-UnpackedBuild $latest
+                if (-not $b.Running) {
+                    Start-BrowserWithArg $b ('"--load-extension=' + $src + '"')
+                    $installNote = "launched with unpacked build ($src)"
+                } else {
+                    $installNote = "unpacked staged at $src (load in chrome://extensions)"
+                }
+                $unpackedOk++
+            } elseif ($b.Id -eq 'edge' -and -not $IsAdmin -and -not $UseCrx) {
+                $hkcuExt = "HKCU:\Software\Microsoft\Edge\Extensions\$EDGE_ID"
+                Set-RegKey $hkcuExt
+                New-ItemProperty -LiteralPath $hkcuExt -Name 'update_url' -Value $EDGE_FEED -PropertyType String -Force | Out-Null
+                $policyOk++; $pendingNextStart = $true
+                $installNote = 'HKCU external extension registered'
+            } else {
+                # Turbo, Opera, Cent, Thorium, Yandex, or non-elevated Chromium.
+                # Channel order only - each CRX is downloaded lazily when its turn comes.
+                $crxChannels = @(Get-CrxChannels $(if ($verInfo) { $verInfo.Source } else { 'github' }))
             }
-            $ep = Start-TempDevToolsBrowser $b $ud "chrome-extension://$($uboInfo.Id)/settings.html"
-            if ($ep) { try { $ws = Connect-CdpBrowser $ep } catch { $ws = $null } }
         }
 
-        if (-not $ws) {
-            try { Set-Clipboard -Value $BackupPath } catch { }
-            Write-Warn "$($b.Name): could not attach DevTools; backup path copied to clipboard ($BackupPath)."
+        # Open channels one at a time and wait for the browser to confirm the install.
+        # The next channel's CRX is only downloaded if the previous one failed or timed out.
+        $installedThis = $false
+        $triedCrx = $false
+        if ($crxChannels.Count -gt 0) {
+            foreach ($chName in $crxChannels) {
+                $cand = $null
+                try { $cand = Get-CrxFromChannel $chName $latest }
+                catch {
+                    Write-Warn ("{0}: {1} CRX unavailable ({2})" -f $label, $chName, $_.Exception.Message)
+                    continue
+                }
+                if (-not $cand) { continue }
+                $triedCrx = $true
+                $promptUtc = [DateTime]::UtcNow
+                $allowSameNewer = ($b.Action -eq 'Reinstall')
+                $allowSame = ($cand.Channel -eq 'edge-cdn')
+                # UIA is best-effort and shares the single $WaitSec budget with Wait-ForChromiumUbo.
+                $opened = @{ Clicked = $false; Method = 'user'; Ubo = $null }
+                try { $opened = Open-CrxWithAutoConfirm $b $cand.Path $WaitSec $b.UboInfo $promptUtc $allowSameNewer $allowSame }
+                catch { Write-Warn ("{0}: UI Automation unavailable ({1}); confirm the prompt in the browser" -f $label, $_.Exception.Message) }
+                $crxUsed = $cand.Path
+                $autoTag = if ($opened.Clicked) { ', auto-confirmed (UIA)' } elseif ($RequireConfirm -or -not $NoConfirm) { '' } else { '' }
+                $installNote = "opened $(Split-Path $cand.Path -Leaf) ($($cand.Channel)$autoTag)"
+                $newUbo = $opened.Ubo
+                if ($newUbo) {
+                    Start-Sleep -Milliseconds 300
+                } else {
+                    $remSec = [math]::Max(1, [int][math]::Ceiling($WaitSec - ([DateTime]::UtcNow - $promptUtc).TotalSeconds))
+                    $newUbo = Wait-ForChromiumUbo $b $b.UboInfo $remSec $label $promptUtc $allowSameNewer $allowSame
+                }
+                if ($newUbo) {
+                    $ubo = $newUbo; $installedOk++; $installedThis = $true
+                    $chan = Get-UpdateChannel $ubo
+                    $suffix = if ($chan -in @('github-cdn','edge-cdn','cws-cdn','amo-cdn')) { ' (self-updates from CDN)' }
+                              elseif ($chan -eq 'local') { ' (unpacked build: update manually)' } else { '' }
+                    $installNote = "installed $($ubo.Version) via $($cand.Channel)$suffix"
+                    break
+                }
+                Write-Warn ("{0}: {1} not confirmed within {2}s - trying next channel" -f $label, $cand.Channel, $WaitSec)
+            }
+            if (-not $triedCrx) {
+                $src = Get-UnpackedBuild $latest
+                if (-not $b.Running) { Start-BrowserWithArg $b ('"--load-extension=' + $src + '"') }
+                $unpackedOk++
+                $installNote = "CRX unavailable; unpacked staged at $src"
+            } elseif (-not $installedThis -and -not $ubo) {
+                $prompted++; $unconfirmedCrx = $crxUsed
+                if (-not $SkipRestore) { $restoreFailed++ }
+                Write-Warn ("{0}: no channel confirmed the install; confirm it, then run -RestoreOnly" -f $label)
+                continue
+            } elseif (-not $installedThis) {
+                $prompted++; $unconfirmedCrx = $crxUsed
+            }
+        }
+
+        if ($SkipRestore) {
+            Write-Step "$label - $installNote (no restart)" $pct
             continue
         }
-        $rRes = Invoke-CdpRestoreOnWs $ws $BackupPath $uboInfo.Id
-        if ($rRes -eq 'ok') {
-            $suffix = if ($ep.Owned) { '' } else { ' (no restart)' }
-            Write-Ok "$($b.Name): settings applied$suffix."
-            $appliedState[$stampKey] = [ordered]@{ settingsSha = $settingsSha; uboId = $uboInfo.Id; uboVersion = $uboInfo.Version; timestamp = $Stamp }
-            [System.IO.File]::WriteAllText($appliedFile, ($appliedState | ConvertTo-Json -Depth 5), $Utf8NoBom)
+
+        # Check whether identical settings were already stamped for this exact install
+        $sk = Get-AppliedStampKey $b $ubo
+        $prev = if ($appliedState.ContainsKey($sk)) { $appliedState[$sk] } else { $null }
+        if (-not $Force -and -not $RestoreOnly -and -not $needInstall -and $prev -and $prev.settingsSha -eq $settings.Sha256) {
+            continue
+        }
+
+        # Try managed-storage policy (HKLM if admin, HKCU if writable) for policy-capable browsers
+        if (-not $settingsViaPolicy -and $b.PolicyKey) {
+            $curId = if ($ubo) { $ubo.Id } else { $b.UboId }
+            $extra = if ($b.Id -eq 'edge') { @($curId) } else { @($CWS_ID, $curId) }
+            if ($IsAdmin) {
+                Set-ChromiumPolicy $b.PolicyKey $adminJson $extra $false 'HKLM'
+                $settingsViaPolicy = 'HKLM policy'
+            } elseif (Set-ChromiumAdminSettingsHkcu $b.PolicyKey $adminJson $extra) {
+                $settingsViaPolicy = 'HKCU policy'
+            } else {
+                $needAdminHint = $true
+            }
+        }
+
+        # Also apply immediately over live CDP if a debug port is already open on a policy browser
+        $impMethod = $settingsViaPolicy
+        if ($settingsViaPolicy) {
+            if ($ubo -and $b.Running) {
+                if ($liveWs -and $liveWs.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
+                    try {
+                        if (Invoke-CdpRestore $liveWs $ubo.Id $settings.Compact $backupLeaf $Cloud $ubo.ProfilePath) {
+                            $impMethod = "$settingsViaPolicy + live CDP"
+                        }
+                    } catch { }
+                } else {
+                    $ep = Find-LiveDevToolsEndpoint $b.UserDataDir $b.MainCmd
+                    if ($ep) {
+                        $ws = $null
+                        try {
+                            $ws = Connect-CdpBrowser $ep $label
+                            if (Invoke-CdpRestore $ws $ubo.Id $settings.Compact $backupLeaf $Cloud $ubo.ProfilePath) {
+                                $impMethod = "$settingsViaPolicy + live CDP"
+                            }
+                        } catch { } finally { Close-CdpEndpoint $ws $ep }
+                    }
+                }
+            }
+            $restoredOk++
+            & $recordStamp $b $ubo $impMethod
+            $prefix = if ($installNote) { "$installNote, " } else { '' }
+            Write-Step ("{0} - {1}settings applied via {2} (cloud {3}, no restart)" -f $label, $prefix, $impMethod, $cloudTag) $pct
+            continue
+        }
+
+        # Policy-less browsers (Turbo, Opera, Cent, Thorium, Yandex) or restricted HKCU: import via CDP / UIA
+        if (-not $ubo) {
+            if ($pendingNextStart) {
+                $restoreFailed++
+                Write-Step "$label - $installNote (applies on next start)" $pct
+                Write-Warn ("{0}: run elevated for HKLM adminSettings, or re-run -RestoreOnly after Edge installs uBO" -f $label)
+            } elseif ($RestoreOnly) {
+                throw 'uBlock Origin is not installed in this browser (run without -RestoreOnly)'
+            } else {
+                $restoreFailed++; $needFallbackNote = $true
+                Write-Step "$label - $installNote (no restart)" $pct
+                Write-Warn ("{0}: load uBlock Origin first, then run -RestoreOnly to import settings" -f $label)
+            }
+            continue
+        }
+
+        $res = Import-ChromiumUboSettings $b $ubo $settings $backupPath $Cloud $label $liveWs
+        if ($res.Ok) {
+            $restoredOk++
+            & $recordStamp $b $ubo $res.Method
+            $prefix = if ($installNote) { "$installNote, " } else { '' }
+            Write-Step ("{0} - {1}settings imported via {2} (cloud {3}, no restart)" -f $label, $prefix, $res.Method, $cloudTag) $pct
         } else {
-            try { Set-Clipboard -Value $BackupPath } catch { }
-            Write-Warn "$($b.Name): settings restore failed ($rRes); backup path copied to clipboard."
+            $restoreFailed++; $needFallbackNote = $true
+            if ($installNote) { Write-Step "$label - $installNote (no restart)" $pct }
+            Write-Warn ("{0}: settings import failed ({1})" -f $label, $res.Reason)
         }
-        if ($relaunchAfter) {
-            Close-CdpEndpoint $ws $ep; $ws = $null; $ep = $null
-            Start-Process -FilePath $b.Exe
-        }
+    } catch {
+        $skipped++
+        Write-Tag 'SKIP' ("{0}: {1}" -f $label, $_.Exception.Message) 'Yellow'
     } finally {
-        Close-CdpEndpoint $ws $ep
+        if ($liveWs -or $liveEp) { Close-CdpEndpoint $liveWs $liveEp }
     }
 }
+
+$done = $policyOk + $installedOk + $prompted + $unpackedOk + $restoredOk
+if ($done -eq 0) {
+    $why = if ($skipped -gt 0 -or $restoreFailed -gt 0) { "{0} failed/skipped" -f ($skipped + $restoreFailed) } else { 'no targets matched' }
+    Write-Tag 'ERR' ("uBlock Origin {0} - nothing completed ({1})" -f $latest, $why) 'Red'
+    if ($needFallbackNote) {
+        Write-Tag 'NOTE' "enable chrome://inspect/#remote-debugging and re-run -RestoreOnly (backup: $backupPath)" 'Cyan'
+    }
+    Finish 4; return
+}
+
+$parts = New-Object System.Collections.Generic.List[string]
+if ($installedOk -gt 0)   { $parts.Add("$installedOk installed") }
+if ($policyOk -gt 0)      { $parts.Add("$policyOk policy") }
+if ($unpackedOk -gt 0)    { $parts.Add("$unpackedOk unpacked") }
+if ($prompted -gt 0)      { $parts.Add("$prompted awaiting confirm") }
+if ($restoredOk -gt 0)    { $parts.Add("$restoredOk settings applied") }
+if ($restoreFailed -gt 0) { $parts.Add("$restoreFailed settings pending") }
+if ($skipped -gt 0)       { $parts.Add("$skipped skipped") }
+Write-Step ("uBlock Origin {0} - {1}" -f $latest, ($parts -join ', ')) 100
+
+# Advice lines appear ONLY for the specific step that actually failed.
+# A clean success ends with the summary line and the version/time line - zero NOTEs.
+if ($unconfirmedCrx) {
+    Write-Tag 'NOTE' "if the browser did not prompt, drag onto chrome://extensions: $unconfirmedCrx" 'Cyan'
+}
+if ($needFallbackNote -and $restoreFailed -gt 0) {
+    $clip = ''
+    try { Set-Clipboard -Value $backupPath -ErrorAction Stop; $clip = ' (copied to clipboard)' } catch { }
+    Write-Tag 'NOTE' "fallback: enable chrome://inspect/#remote-debugging and run -RestoreOnly, or import $backupPath$clip" 'Cyan'
+}
+if ($needAdminHint -and $restoreFailed -gt 0) {
+    Write-Warn 'run elevated to write HKLM policies and adminSettings silently'
+}
+if (($prompted -gt 0 -or $unconfirmedCrx) -and $NoConfirm -and -not $RequireConfirm) {
+    Write-Warn 'pass -RequireConfirm to confirm the Add extension prompt manually'
+}
+if ($skipped -gt 0 -or $restoreFailed -gt 0) {
+    foreach ($n in $mv2Notes) { Write-Warn $n }
+    foreach ($sd in $strayDirs) { Write-Warn "stray rev 1.5.1 folder (safe to delete): $sd" }
+}
+
+if ($skipped -gt 0 -or $restoreFailed -gt 0) { Finish 1; return }
+Finish 0; return

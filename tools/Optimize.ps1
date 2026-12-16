@@ -67,6 +67,7 @@ try {
         'TweakMemTCP.ps1',
         'TweakSMB.ps1',
         'InstallWinget.ps1',
+        'InstalluBlock.ps1',
         'TweakDrives.ps1'
     )
 
